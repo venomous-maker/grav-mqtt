@@ -44,6 +44,12 @@ milliseconds (lower is better); memory is peak RSS. See [bench/](bench/) for how
 grav add /path/to/grav-mqtt          # or: grav add github.com/venomous-maker/grav-mqtt
 ```
 
+**Required Grav:** a Grav whose std lets one thread read a TLS connection while another
+writes to it, and lets any thread close it. That is newer than 1.24.0-beta.7 and has no
+version number yet: it is in Grav's `main` from commit `ffed8db`, under "TLS from several
+threads" in the Unreleased section of its changelog. With an older Grav this package still
+builds, but `mqtts://` connections can be corrupted or reset, or hang.
+
 ## Connecting
 
 ```typescript
@@ -94,7 +100,7 @@ c.publishBytes("cam/1/frame", jpegBytes, 1)
 - **QoS 1 and 2** return once the broker confirms. They throw `TimeoutError`
   after `timeout` ms, and `MqttError` when an MQTT 5 broker refuses, for example
   "not authorized" or "quota exceeded".
-- **Several threads** may publish on one client at the same time.
+- **Several threads** may publish on one client at the same time (see [Threads](#threads)).
 
 MQTT 5 properties go on the message:
 
@@ -167,6 +173,24 @@ to `reconnectMaxMs` (30 s). Then:
 client's threads and makes waiting calls throw. A client is used for one
 connection's lifetime: make a new one to connect again after `disconnect()`.
 
+## Threads
+
+A connected client has two threads of its own: one reads everything the broker sends and
+runs the handlers, the other keeps the connection alive. TCP and TLS work the same way:
+
+- **Publishing while receiving:** any thread may call `publish`, `subscribe`, `unsubscribe`,
+  `receive` and `disconnect`. Packets go out whole, one at a time. Reading does not hold up
+  a publish, not even while a large message is still arriving.
+- **Closing:** `disconnect()` may come from any thread, also while others wait. A waiting
+  `receive()` returns null, and a waiting `publish` or `subscribe` throws `NetError`.
+- **A lost connection:** a `publish` stuck on a connection that the client drops fails
+  at once, rather than at a timeout.
+- **In a handler:** `publish` with QoS 1 or 2 doesn't wait for the broker's answer, which the
+  same thread has to read. `subscribe` and `unsubscribe` throw `StateError` for that reason.
+
+The client leaves the locking of the TLS session to Grav's std, hence the
+[required Grav](#install).
+
 ## Keep-alive
 
 With `keepAlive` set, the client sends PINGREQ when it has sent nothing for that
@@ -223,7 +247,7 @@ grav test tests/mqtt.grav
 The test file needs `mosquitto`, `mosquitto_passwd` and `openssl` on PATH. It
 starts its own brokers on free ports: plain, with a password file, and with TLS
 using a certificate authority it creates. It also runs a fake broker that breaks
-the protocol in several ways.
+the protocol in several ways. The tests also pass with `-O2`, `--sanitize` and `--race`.
 
 ## License
 
