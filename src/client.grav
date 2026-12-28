@@ -23,8 +23,6 @@ import "packet.grav"
 
 %{
 #include <sys/socket.h>
-#include <poll.h>
-#include <errno.h>
 %}
 
 namespace mqtt {
@@ -166,6 +164,9 @@ namespace mqtt {
     class MqttClient {
         public options: MqttOptions
         private conn: TcpStream = null
+        // Held while a packet is written. Any thread may send, and a packet must go out
+        // whole: the std writes a large one in pieces, and another thread's packet
+        // between two of them would break the MQTT stream. Reads never take it.
         private writeLock: Mutex = new Mutex()
         private state: Mutex = new Mutex()
         private pending: HashMap<int, MqttPending> = new HashMap<int, MqttPending>()
@@ -186,9 +187,9 @@ namespace mqtt {
         private reader: Thread = null
         private pinger: Thread = null
         private readerId: AtomicLong = new AtomicLong(0)
-        // Guards `conn` itself (who holds it). `writeLock` is held while a packet is
-        // written, and, over TLS, while one is read: OpenSSL does not take a read and
-        // a write on one connection at the same time.
+        // Guards the field `conn`, which a reconnect replaces while other threads take
+        // it: not the connection, which one thread may read, others write (one at a
+        // time: writeLock) and any close, plain or TLS (the std sees to that).
         private connLock: Mutex = new Mutex()
         private inflight: Semaphore = null
         private hadSession: AtomicBool = new AtomicBool(false)
@@ -684,25 +685,9 @@ namespace mqtt {
                 try {
                     let c = self.current();
                     if (c == null) { throw new NetError("not connected"); }
-                    let tls = c.isTls();
                     while (true) {
-                        let first = 0;
-                        let body: Bytes = null;
-                        if (tls) {
-                            // Waits with no lock held; reads the packet holding the write lock.
-                            self.writeLock.lock();
-                            let ready = c.hasBufferedInput();
-                            self.writeLock.unlock();
-                            if (!ready) { MqttClient.waitReadable(c, self.readWaitMs()); }
-                            self.writeLock.lock();
-                            try {
-                                first = c.readExactly(1).get(0);
-                                body = self.readBody(c, PacketType.name(first >> 4));
-                            } finally { self.writeLock.unlock(); }
-                        } else {
-                            first = c.readExactly(1).get(0);
-                            body = self.readBody(c, PacketType.name(first >> 4));
-                        }
+                        let first = c.readExactly(1).get(0);
+                        let body = self.readBody(c, PacketType.name(first >> 4));
                         self.lastRecv.set(Time.monotonicMs());
                         self.handle(first >> 4, first & 15, body);
                     }
@@ -772,10 +757,7 @@ namespace mqtt {
             let c = self.conn;
             self.conn = null;
             self.connLock.unlock();
-            // (a write under way ends before the connection is closed)
-            self.writeLock.lock();
-            self.writeLock.unlock();
-            if (c != null) { c.close(); }
+            if (c != null) { c.close(); }      // (a write still waiting on it fails now)
             self.state.lock();
             let drop = new Array<int>();
             for (k in self.pending.keys()) {
@@ -962,8 +944,9 @@ namespace mqtt {
                 let since = self.pingSince.get();
                 if (since > 0 && now - since > (self.options.timeoutMs as long) && !self.delivering.get() && now - self.lastRecv.get() > (self.options.timeoutMs as long)) {
                     // The broker stopped answering: drop the connection (the reading thread reconnects).
+                    // (under the lock, which disconnect() holds to look at the same connection)
                     self.connLock.lock();
-                    if (self.conn != null) { MqttClient.wake(self.conn); }   // (under the lock: not closed meanwhile)
+                    if (self.conn != null) { self.conn.close(); }
                     self.connLock.unlock();
                     continue;
                 }
@@ -992,31 +975,29 @@ namespace mqtt {
             }
             self.connected.set(false);
             self.stopLatch.countDown();
-            // The reading thread may be inside a read on the connection: it is woken
-            // (closing it from here could free a TLS session under that read), and the
-            // connection is closed once that thread and any write are done with it.
+            // The connection is ended both ways, which wakes the reading thread, but closed
+            // only once that thread has read what had already come. close() alone would wake
+            // it too, but closing a socket with input unread resets the connection, and a
+            // reset throws away what is still on its way to the broker: the last QoS 0
+            // messages, and the DISCONNECT that keeps the will from being published.
+            // (Input that comes after this can still cause one.)
             self.connLock.lock();
             let c = self.conn;
             self.conn = null;
-            if (c != null) { MqttClient.wake(c); }
+            if (c != null && !c.isClosed()) {
+                let fd = c.fileno();
+                %{ shutdown(fd, SHUT_RDWR); %};
+            }
             self.connLock.unlock();
             let inReader = self.reader != null && Async.threadId() == self.readerId.get();
             self.failAll("the client disconnected");
             if (self.reader != null && !inReader) { self.reader.join(); }
-            self.writeLock.lock();
-            self.writeLock.unlock();
             if (c != null) { c.close(); }
             if (self.pinger != null) { self.pinger.join(); }
             self.inbox.close();
         }
         // The same as disconnect().
         public fn close() { self.disconnect(); }
-        // Ends the reads and writes on `c` now, from any thread, without freeing it:
-        // a thread blocked reading it gets an error. Only the reading thread closes it.
-        private static fn wake(c: TcpStream) {
-            let fd = c.fileno();
-            %{ shutdown(fd, SHUT_RDWR); %};
-        }
         // The connection now (null while there is none).
         private fn current() -> TcpStream {
             self.connLock.lock();
@@ -1029,16 +1010,6 @@ namespace mqtt {
         private fn readWaitMs() -> int {
             let ka = self.keepAliveMs.get();
             return ka > 0 ? (ka * 2 + (self.options.timeoutMs as long)) as int : 0;
-        }
-        // Waits, holding no lock, until `c` has bytes to read, or it is woken (see
-        // wake): TimeoutError after `ms` (0: no limit).
-        private static fn waitReadable(c: TcpStream, ms: int) {
-            let fd = c.fileno();
-            let r = %{ ({ struct pollfd grav_p; grav_p.fd = fd; grav_p.events = POLLIN; grav_p.revents = 0;
-                          int grav_r; grav_blocking_enter();
-                          do { grav_r = poll(&grav_p, 1, ms > 0 ? ms : -1); } while (grav_r < 0 && errno == EINTR);
-                          grav_blocking_leave(); grav_r; }) %} as int;
-            if (r == 0) { throw new TimeoutError("nothing from the MQTT broker in ${ms} ms"); }
         }
     }
 

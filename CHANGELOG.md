@@ -6,6 +6,18 @@ compiler versions it builds with.
 
 ## Unreleased
 
+- **Requires a Grav newer than 1.24.0-beta.7:** one with "TLS from several threads" and
+  "`close()` from another thread" in its changelog (`main` from commit `ffed8db`; no version
+  number yet, so `grav.toml` does not say so).
+- Over TLS, the client leaves the locking of the session to Grav's std. The reading thread no
+  longer polls the socket itself or holds the write lock while it reads a packet, so a large
+  message that is still arriving does not hold up a publish.
+- A connection that is dropped is closed at once, which fails a publish still waiting to
+  write to it. The client used to wait for that write to end first: without a keep-alive,
+  for ever.
+- Tests: publishing and receiving at once over TLS, `disconnect()` from another thread while
+  the client waits to read, and connections dropped while a read or a write waits.
+
 ## 0.1.0
 
 The first release.
