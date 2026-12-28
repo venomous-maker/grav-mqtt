@@ -8,7 +8,7 @@ import "../src/mqtt.grav"
 use mqtt.*
 
 fn main(args: Array<string>) {
-    let port = Format.toIntOr(args.size() > 0 ? args[0] : OS.getEnvOr("MQTT_PORT", "1883"), 1883);
+    let port = Format.toIntOr(args.isEmpty() ? OS.getEnvOr("MQTT_PORT", "1883") : args[0], 1883);
     let n = 20000;
     let m = 2000;
     let url = "mqtt://127.0.0.1:${port}";
