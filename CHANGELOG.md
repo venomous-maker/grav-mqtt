@@ -6,6 +6,8 @@ compiler versions it builds with.
 
 ## Unreleased
 
+## 0.2.0 (2026-12-29)
+
 - **Requires Grav 1.24.0-beta.8**, whose std makes one TLS session safe to use from several
   threads.
 - **Fixed: every process made up the same client id.** It came from `Random`, which starts from
