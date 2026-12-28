@@ -21,10 +21,6 @@ import "std"
 import "std/net"
 import "packet.grav"
 
-%{
-#include <sys/socket.h>
-%}
-
 namespace mqtt {
 
     // The broker refused something: a CONNACK, SUBACK, PUBACK, PUBREC or
@@ -128,6 +124,9 @@ namespace mqtt {
         // Messages kept for receive() while nobody takes them; the broker waits
         // (TCP backpressure) once it is full.
         public inboxSize: int = 1024
+        // How long disconnect() waits for the broker to take what was sent and close
+        // the connection (which a broker does as soon as it reads the goodbye).
+        public disconnectTimeoutMs: int = 5000
         // Sent by the broker if this client disappears without disconnect().
         public will: MqttMessage = null
         // MQTT 5: the will's delay in seconds (-1: none).
@@ -161,9 +160,71 @@ namespace mqtt {
         }
     }
 
+    // What a connection sends, taken apart into packets: read in large pieces, so that
+    // a packet's header costs no read, and no allocation, of its own.
+    class MqttInput {
+        private conn: TcpStream
+        private buf: Bytes = new Bytes()
+        private at: int = 0
+        constructor(conn: TcpStream) { self.conn = conn; }
+
+        // The next byte, waiting for it; NetError at the end of the connection.
+        public fn byte() -> int {
+            if (self.at >= self.buf.size()) {
+                // (a new buffer each time: packets taken from the last one may still be in use)
+                self.buf = self.conn.readBytes(16384);
+                self.at = 0;
+                if (self.buf.isEmpty()) { throw new NetError("the broker closed the connection"); }
+            }
+            let v = self.buf.get(self.at);
+            self.at += 1;
+            return v;
+        }
+        // The rest of a packet after its first byte: its length, `max` at most, and its body.
+        public fn body(what: string, max: int) -> PacketReader {
+            let n: long = 0;
+            let shift = 0;
+            let i = 0;
+            while (true) {
+                if (i == 4) { throw new MqttProtocolError("${what}: a remaining length longer than four bytes"); }
+                let d = self.byte();
+                if (i > 0 && d == 0) { throw new MqttProtocolError("${what}: a remaining length not in its shortest form"); }
+                n = n | (((d & 127) as long) << shift);
+                i += 1;
+                if ((d & 128) == 0) { break; }
+                shift += 7;
+            }
+            if (n > (max as long)) {
+                throw new MqttProtocolError("${what}: a packet of ${n} bytes, past maxPacketBytes (${max})");
+            }
+            let size = n as int;
+            let from = self.at;
+            let have = self.buf.size() - from;
+            if (size <= have) {
+                self.at += size;
+                return new PacketReader(self.buf, what, from, from + size);
+            }
+            let whole = new Bytes(size);
+            whole.append(self.buf.slice(from, from + have));
+            self.at = self.buf.size();
+            while (whole.size() < size) {
+                let piece = self.conn.readBytes(size - whole.size());
+                if (piece.isEmpty()) { throw new NetError("the broker closed the connection inside a packet"); }
+                whole.append(piece);
+            }
+            return new PacketReader(whole, what);
+        }
+    }
+
     class MqttClient {
         public options: MqttOptions
         private conn: TcpStream = null
+        // What `conn` sent, for the reading thread.
+        private input: MqttInput = null
+        // A connection being made, until it is `conn`; and whether CONNECT may have gone
+        // out on it, after which the broker expects a goodbye.
+        private opening: TcpStream = null
+        private greeted: bool = false
         // Held while a packet is written. Any thread may send, and a packet must go out
         // whole: the std writes a large one in pieces, and another thread's packet
         // between two of them would break the MQTT stream. Reads never take it.
@@ -183,13 +244,20 @@ namespace mqtt {
         private lastSent: AtomicLong = new AtomicLong(0)
         private lastRecv: AtomicLong = new AtomicLong(0)
         private pingSince: AtomicLong = new AtomicLong(0)
+        // disconnect(): `stopping` is set under connLock, the latch and the context wake
+        // the client's threads, and stopBy (Time.monotonicMs) is when it stops waiting.
         private stopLatch: CountDownLatch = new CountDownLatch(1)
+        private stopContext: Context = Context.withCancel()
+        private stopBy: AtomicLong = new AtomicLong(0)
+        private readerDone: CountDownLatch = new CountDownLatch(1)
         private reader: Thread = null
         private pinger: Thread = null
         private readerId: AtomicLong = new AtomicLong(0)
-        // Guards the field `conn`, which a reconnect replaces while other threads take
-        // it: not the connection, which one thread may read, others write (one at a
-        // time: writeLock) and any close, plain or TLS (the std sees to that).
+        // Guards the fields `conn`, `input`, `opening` and `greeted`, which a reconnect
+        // replaces while other threads take them, and setting `stopping`: a new connection
+        // is either seen by disconnect() or sees that it was called. It does not guard the
+        // connection, which one thread may read, others write (one at a time: writeLock)
+        // and any close, plain or TLS (the std sees to that).
         private connLock: Mutex = new Mutex()
         private inflight: Semaphore = null
         private hadSession: AtomicBool = new AtomicBool(false)
@@ -276,11 +344,9 @@ namespace mqtt {
         }
 
         private static fn makeClientId() -> string {
-            let sb = new StringBuilder();
-            sb.append("grav-");
-            let digits = "0123456789abcdef";
-            for (i in 0..12) { sb.appendChar(digits[Random.nextInt(0, 15)] as int); }
-            return sb.toString();
+            // (not Random, which starts from the same seed in every process: two programs
+            // with one id take over each other's session)
+            return "grav-" + Crypto.randomBytes(6).toHex();
         }
 
         // ── handlers ─────────────────────────────────────────────────────────────
@@ -336,30 +402,31 @@ namespace mqtt {
             return self.hadSession.get();
         }
 
-        private fn openSocket() -> TcpStream {
-            let o = self.options;
-            if (o.tls) {
-                let ctx = o.tlsContext != null ? o.tlsContext : TlsContext.client();
-                return Tls.connect(o.host, o.port, ctx, o.connectTimeoutMs);
-            }
-            return TcpStream.connect(o.host, o.port, o.connectTimeoutMs);
-        }
-
         // Opens the socket and does the CONNECT / CONNACK exchange. Leaves the
         // client connected, or throws with the socket closed.
         private fn connectOnce() {
             let o = self.options;
-            let c = self.openSocket();
+            let c = TcpStream.connect(o.host, o.port, o.connectTimeoutMs);
+            let input = new MqttInput(c);
             try {
+                self.connLock.lock();
+                self.opening = c;
+                self.greeted = false;
+                self.connLock.unlock();
                 c.setNoDelay(true);
                 c.setTimeoutMs(o.connectTimeoutMs);
+                if (o.tls) { Tls.startClient(c, o.host, o.tlsContext); }
+                self.connLock.lock();
+                let stopped = self.stopping.get();
+                self.greeted = !stopped;
+                self.connLock.unlock();
+                if (stopped) { throw new NetError("the client disconnected"); }
                 c.writeBytes(self.connectPacket());
-                let first = c.readExactly(1).get(0);
+                let first = input.byte();
                 if ((first >> 4) != PacketType.CONNACK || (first & 15) != 0) {
                     throw new MqttProtocolError("the broker answered CONNECT with ${PacketType.name(first >> 4)}");
                 }
-                let body = self.readBody(c, "CONNACK");
-                let r = new PacketReader(body, "CONNACK");
+                let r = input.body("CONNACK", o.maxPacketBytes);
                 let flags = r.u8();
                 if ((flags & 254) != 0) { throw new MqttProtocolError("CONNACK: reserved flags set"); }
                 let code = r.u8();
@@ -388,17 +455,35 @@ namespace mqtt {
                 c.setTimeoutMs(self.readWaitMs());
                 self.hadSession.set(present);
             } catch (e: Exception) {
+                self.connLock.lock();
+                self.opening = null;
+                self.connLock.unlock();
                 c.close();
                 throw e;
             }
-            self.connLock.lock();
-            self.conn = c;
-            self.connLock.unlock();
             let now = Time.monotonicMs();
             self.lastSent.set(now);
             self.lastRecv.set(now);
             self.pingSince.set(0);
-            self.connected.set(true);
+            self.connLock.lock();
+            let stopped = self.stopping.get();
+            if (!stopped) {
+                self.opening = null;
+                self.conn = c;
+                self.input = input;
+                self.connected.set(true);
+            }
+            self.connLock.unlock();
+            if (stopped) {
+                // disconnect() came meanwhile and did not see this connection: its goodbye is ours to say.
+                self.sayGoodbye(c);
+                self.drain(c);
+                self.connLock.lock();
+                self.opening = null;
+                self.connLock.unlock();
+                c.close();
+                throw new NetError("the client disconnected");
+            }
         }
 
         private fn connectPacket() -> Bytes {
@@ -437,27 +522,6 @@ namespace mqtt {
             if (o.username != "") { w.str(o.username); }
             if (o.password != "") { w.bin(Bytes.fromString(o.password)); }
             return w.packet(PacketType.CONNECT, 0);
-        }
-
-        // Reads a packet's remaining length and body, after its first byte.
-        private fn readBody(c: TcpStream, what: string) -> Bytes {
-            let n: long = 0;
-            let shift = 0;
-            let i = 0;
-            while (true) {
-                if (i == 4) { throw new MqttProtocolError("${what}: a remaining length longer than four bytes"); }
-                let d = c.readExactly(1).get(0);
-                if (i > 0 && d == 0) { throw new MqttProtocolError("${what}: a remaining length not in its shortest form"); }
-                n = n | (((d & 127) as long) << shift);
-                i += 1;
-                if ((d & 128) == 0) { break; }
-                shift += 7;
-            }
-            if (n > (self.options.maxPacketBytes as long)) {
-                throw new MqttProtocolError("${what}: a packet of ${n} bytes, past maxPacketBytes (${self.options.maxPacketBytes})");
-            }
-            if (n == 0) { return new Bytes(); }
-            return c.readExactly(n as int);
         }
 
         // ── sending ──────────────────────────────────────────────────────────────
@@ -533,12 +597,13 @@ namespace mqtt {
         }
 
         private fn publishPacket(m: MqttMessage, id: int) -> Bytes {
-            let w = new PacketWriter();
-            w.str(m.topic);
-            if (m.qos > 0) { w.u16(id); }
-            if (self.options.version == 5) { Packet.writeProperties(w, m.properties); }
-            w.raw(m.payload);
-            return w.packet(PacketType.PUBLISH, (m.qos << 1) | (m.retain ? 1 : 0));
+            let props: PacketWriter = null;
+            if (self.options.version == 5 && m.properties != null) {
+                props = new PacketWriter();
+                Packet.writeProperties(props, m.properties);
+            }
+            return Packet.publish(m.topic, m.payload, (m.qos << 1) | (m.retain ? 1 : 0), id,
+                                  self.options.version == 5, props == null ? null : props.buf);
         }
 
         // Waits for `p`'s answer; throws its failure.
@@ -683,13 +748,16 @@ namespace mqtt {
             while (!self.stopping.get()) {
                 let why = "";
                 try {
-                    let c = self.current();
-                    if (c == null) { throw new NetError("not connected"); }
-                    while (true) {
-                        let first = c.readExactly(1).get(0);
-                        let body = self.readBody(c, PacketType.name(first >> 4));
+                    self.connLock.lock();
+                    let input = self.input;
+                    self.connLock.unlock();
+                    if (input == null) { throw new NetError("not connected"); }
+                    while (!self.stopping.get()) {
+                        let first = input.byte();
+                        let r = input.body(PacketType.name(first >> 4), self.options.maxPacketBytes);
                         self.lastRecv.set(Time.monotonicMs());
-                        self.handle(first >> 4, first & 15, body);
+                        if (self.stopping.get()) { break; }
+                        self.handle(first >> 4, first & 15, r);
                     }
                 } catch (e: Exception) {
                     why = e.message();
@@ -713,6 +781,11 @@ namespace mqtt {
                 }
                 if (back && self.connectHandler != null) { try { self.connectHandler(self.hadSession.get()); } catch (e: Exception) { self.failed("onConnect", e); } }
             }
+            if (self.stopping.get()) {
+                let c = self.current();
+                if (c != null) { self.drain(c); }
+            }
+            self.readerDone.countDown();
             self.inbox.close();
         }
 
@@ -756,6 +829,7 @@ namespace mqtt {
             self.connLock.lock();
             let c = self.conn;
             self.conn = null;
+            self.input = null;
             self.connLock.unlock();
             if (c != null) { c.close(); }      // (a write still waiting on it fails now)
             self.state.lock();
@@ -785,12 +859,11 @@ namespace mqtt {
         }
 
         // One packet from the broker.
-        private fn handle(type: int, flags: int, body: Bytes) {
+        private fn handle(type: int, flags: int, r: PacketReader) {
             let v5 = self.options.version == 5;
             let what = PacketType.name(type);
-            if (type == PacketType.PUBLISH) { self.onPublish(flags, body); return; }
+            if (type == PacketType.PUBLISH) { self.onPublish(flags, r); return; }
             if (flags != (type == PacketType.PUBREL ? 2 : 0)) { throw new MqttProtocolError("${what}: bad flags ${flags}"); }
-            let r = new PacketReader(body, what);
             switch (type) {
                 case 4, 5, 7: {                                     // PUBACK, PUBREC, PUBCOMP
                     let id = r.u16();
@@ -872,12 +945,11 @@ namespace mqtt {
             if (rel != null) { self.send(rel); }
         }
 
-        private fn onPublish(flags: int, body: Bytes) {
+        private fn onPublish(flags: int, r: PacketReader) {
             let qos = (flags >> 1) & 3;
             if (qos == 3) { throw new MqttProtocolError("PUBLISH: QoS 3"); }
             let dup = (flags & 8) != 0;
             if (qos == 0 && dup) { throw new MqttProtocolError("PUBLISH: DUP set on a QoS 0 message"); }
-            let r = new PacketReader(body, "PUBLISH");
             let topic = r.str();
             if (topic == "" || Str.contains(topic, "+") || Str.contains(topic, "#")) {
                 throw new MqttProtocolError("PUBLISH: the topic name '${topic}' is empty or holds a wildcard");
@@ -918,19 +990,30 @@ namespace mqtt {
             self.delivering.set(true);
             try {
                 self.state.lock();
-                let hs = new Array<fn(MqttMessage)>();
+                // (nearly always one handler: a list only for more)
+                let first: fn(MqttMessage) = null;
+                let more: Array<fn(MqttMessage)> = null;
                 for (s in self.subs) {
-                    if (s.handler != null && Packet.matches(s.filter, m.topic)) { hs.push(s.handler); }
+                    if (s.handler == null || !Packet.matches(s.filter, m.topic)) { continue; }
+                    if (first == null) { first = s.handler; continue; }
+                    if (more == null) { more = new Array<fn(MqttMessage)>(); }
+                    more.push(s.handler);
                 }
                 self.state.unlock();
-                if (!hs.isEmpty()) {
-                    for (h in hs) { try { h(m); } catch (e: Exception) { self.failed("a handler for ${m.topic}", e); } }
+                if (first != null) {
+                    self.run(first, m);
+                    if (more != null) { for (h in more) { self.run(h, m); } }
                 } else if (self.messageHandler != null) {
                     try { self.messageHandler(m); } catch (e: Exception) { self.failed("onMessage for ${m.topic}", e); }
                 } else {
-                    self.inbox.send(m);
+                    // Waits for room; disconnect() ends the wait (CancelledError), and the
+                    // message, not acknowledged, stays the broker's.
+                    self.inbox.send(m, self.stopContext);
                 }
             } finally { self.delivering.set(false); }
+        }
+        private fn run(h: fn(MqttMessage), m: MqttMessage) {
+            try { h(m); } catch (e: Exception) { self.failed("a handler for ${m.topic}", e); }
         }
 
         // ── keep-alive ───────────────────────────────────────────────────────────
@@ -960,41 +1043,91 @@ namespace mqtt {
         }
 
         // ── disconnecting ────────────────────────────────────────────────────────
-        // Says goodbye (so the broker does not send the will), stops the client's
-        // threads and closes the connection. Waiting publish, subscribe and
-        // unsubscribe calls fail with NetError; receive() returns what is left, then null.
+        // Says goodbye (so the broker does not send the will), waits until the broker has
+        // taken everything sent before it and closed the connection (disconnectTimeoutMs
+        // at most), and stops the client's threads. Waiting publish, subscribe and
+        // unsubscribe calls fail with NetError; receive() returns what is in the inbox,
+        // then null. Messages that had not reached a handler or the inbox are dropped.
         public fn disconnect() {
-            if (self.stopping.get()) { return; }
-            self.stopping.set(true);
-            if (self.connected.get()) {
-                let w = new PacketWriter();
-                if (self.options.version == 5) { w.u8(0); }
-                try { self.send(w.packet(PacketType.DISCONNECT, 0)); } catch (e: Exception) {
-                    // (already gone: nothing to say goodbye to)
-                }
-            }
-            self.connected.set(false);
-            self.stopLatch.countDown();
-            // The connection is ended both ways, which wakes the reading thread, but closed
-            // only once that thread has read what had already come. close() alone would wake
-            // it too, but closing a socket with input unread resets the connection, and a
-            // reset throws away what is still on its way to the broker: the last QoS 0
-            // messages, and the DISCONNECT that keeps the will from being published.
-            // (Input that comes after this can still cause one.)
             self.connLock.lock();
+            if (self.stopping.get()) { self.connLock.unlock(); return; }
+            self.stopBy.set(Time.monotonicMs() + (self.options.disconnectTimeoutMs as long));
+            self.stopping.set(true);
+            self.connected.set(false);                 // (no more packets but the goodbye)
             let c = self.conn;
-            self.conn = null;
-            if (c != null && !c.isClosed()) {
-                let fd = c.fileno();
-                %{ shutdown(fd, SHUT_RDWR); %};
-            }
+            let early = self.greeted ? null : self.opening;
             self.connLock.unlock();
-            let inReader = self.reader != null && Async.threadId() == self.readerId.get();
+            self.stopLatch.countDown();
+            self.stopContext.cancel("the client disconnected");
+            if (early != null) { early.close(); }      // (no CONNECT yet: nothing to say goodbye to)
+            // Only the sending side is ended. Closing a socket with input unread, or that input
+            // still comes to, resets the connection, and a reset throws away what is on its
+            // way to the broker: the last QoS 0 messages, and the DISCONNECT that keeps the
+            // will from being published. So the reading thread reads on until the broker closes.
+            if (c != null && !self.sayGoodbye(c)) { c.close(); }
             self.failAll("the client disconnected");
-            if (self.reader != null && !inReader) { self.reader.join(); }
+            if (self.onReader()) {
+                if (c != null) { self.drain(c); }      // (a handler: this is the reading thread)
+            } else if (self.reader != null) {
+                if (!self.readerDone.waitFor(self.stopLeft())) {
+                    // The broker neither answers nor closes: enough.
+                    if (c != null) { c.close(); }
+                    self.connLock.lock();
+                    let o = self.opening;
+                    self.connLock.unlock();
+                    if (o != null) { o.close(); }
+                }
+                self.reader.join();
+            }
             if (c != null) { c.close(); }
+            self.connLock.lock();
+            self.conn = null;
+            self.input = null;
+            self.connLock.unlock();
             if (self.pinger != null) { self.pinger.join(); }
             self.inbox.close();
+        }
+        // Milliseconds left for disconnect() (0 once its time is up).
+        private fn stopLeft() -> int {
+            let left = self.stopBy.get() - Time.monotonicMs();
+            return left > 0 ? left as int : 0;
+        }
+        // Bounds the reads and writes on `c` that start from now on by disconnect()'s time.
+        // (Under the lock: the disconnecting and the reading thread both do it.)
+        private fn boundByStop(c: TcpStream) {
+            let left = self.stopLeft();
+            self.connLock.lock();
+            c.setTimeoutMs(left > 0 ? left : 1);
+            self.connLock.unlock();
+        }
+        // Sends DISCONNECT and ends the sending side; whether that worked.
+        private fn sayGoodbye(c: TcpStream) -> bool {
+            // A thread may be stuck writing to a broker that takes nothing: not waited for longer than the rest.
+            while (!self.writeLock.tryLock()) {
+                if (self.stopLeft() == 0) { return false; }
+                Async.sleepMs(1);
+            }
+            try {
+                self.boundByStop(c);
+                let w = new PacketWriter();
+                if (self.options.version == 5) { w.u8(0); }
+                c.writeBytes(w.packet(PacketType.DISCONNECT, 0));
+                c.shutdownWrite();
+                return true;
+            } catch (e: Exception) {
+                return false;                          // (already gone)
+            } finally { self.writeLock.unlock(); }
+        }
+        // Reads and drops what the broker still sends, until it closes or time is up.
+        private fn drain(c: TcpStream) {
+            try {
+                while (self.stopLeft() > 0) {
+                    self.boundByStop(c);
+                    if (c.readBytes(65536).isEmpty()) { return; }
+                }
+            } catch (e: Exception) {
+                // (closed, or nothing came in time)
+            }
         }
         // The same as disconnect().
         public fn close() { self.disconnect(); }
