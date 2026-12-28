@@ -56,12 +56,31 @@ fn eventually(ms: int, cond: fn() -> bool) -> bool {
     return cond();
 }
 
-// A broker that answers CONNECT with `connack`, then hands the socket to `script`.
-fn fakeBroker(connack: Bytes, script: fn(TcpStream)) -> int {
+// A Mosquitto broker with TLS, whose certificate the authority in ca.pem signed.
+fn tlsBroker(name: string) -> Broker {
+    let d = scratch();
+    let sh = "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=grav-mqtt-ca -keyout ${d}/ca.key -out ${d}/ca.pem 2>/dev/null && " +
+             "openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout ${d}/srv.key -out ${d}/srv.csr 2>/dev/null && " +
+             "printf 'subjectAltName=DNS:localhost,IP:127.0.0.1' > ${d}/ext && " +
+             "openssl x509 -req -in ${d}/srv.csr -CA ${d}/ca.pem -CAkey ${d}/ca.key -CAcreateserial -days 2 -extfile ${d}/ext -out ${d}/srv.pem 2>/dev/null";
+    assertEq(new Command("sh").args(["-c", sh]).run().code, 0);
+    return new Broker(name, "allow_anonymous true\ncertfile ${d}/srv.pem\nkeyfile ${d}/srv.key\n");
+}
+// A client of `b` (a tlsBroker) that trusts its authority; not connected yet.
+fn tlsClient(b: Broker, query: string = "") -> MqttClient {
+    let o = MqttClient.parseUrl("mqtts://localhost:${b.port}?reconnect=false" + (query == "" ? "" : "&" + query));
+    o.tlsContext = TlsContext.client().trustFile("${b.dir}/ca.pem");
+    return new MqttClient(o);
+}
+
+// A broker that answers CONNECT with `connack`, then hands the socket to `script`;
+// over TLS when `tls` is given. Counts `ended` down once it is done with the socket.
+fn fakeBroker(connack: Bytes, script: fn(TcpStream), tls: TlsContext = null, ended: CountDownLatch = null) -> int {
     let l = TcpListener.bind("127.0.0.1", 0);
     let port = l.port();
     Thread.spawn(fn() {
         let s = l.accept();
+        if (tls != null) { Tls.startServer(s, tls); }
         readPacket(s);
         s.writeBytes(connack);
         try { script(s); } catch (e: Exception) {
@@ -69,6 +88,7 @@ fn fakeBroker(connack: Bytes, script: fn(TcpStream)) -> int {
         }
         s.close();
         l.close();
+        if (ended != null) { ended.countDown(); }
     }).detach();
     return port;
 }
@@ -377,16 +397,8 @@ test "a bad password is refused with the broker's reason, in both versions" {
 }
 
 test "TLS, checked against our own certificate authority" {
-    let d = scratch();
-    let sh = "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=grav-mqtt-ca -keyout ${d}/ca.key -out ${d}/ca.pem 2>/dev/null && " +
-             "openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout ${d}/srv.key -out ${d}/srv.csr 2>/dev/null && " +
-             "printf 'subjectAltName=DNS:localhost,IP:127.0.0.1' > ${d}/ext && " +
-             "openssl x509 -req -in ${d}/srv.csr -CA ${d}/ca.pem -CAkey ${d}/ca.key -CAcreateserial -days 2 -extfile ${d}/ext -out ${d}/srv.pem 2>/dev/null";
-    assertEq(new Command("sh").args(["-c", sh]).run().code, 0);
-    let b = new Broker("tls", "allow_anonymous true\ncertfile ${d}/srv.pem\nkeyfile ${d}/srv.key\n");
-    let o = MqttClient.parseUrl("mqtts://localhost:${b.port}?reconnect=false");
-    o.tlsContext = TlsContext.client().trustFile("${d}/ca.pem");
-    let c = new MqttClient(o);
+    let b = tlsBroker("tls");
+    let c = tlsClient(b);
     c.connect();
     c.subscribe("tls/x", 1);
     c.publish("tls/x", "secret", 1);
@@ -394,6 +406,70 @@ test "TLS, checked against our own certificate authority" {
     c.disconnect();
     // Not trusted: the system's authorities do not know ours.
     assertEq(throws(fn() { MqttClient.open("mqtts://localhost:${b.port}?reconnect=false"); }), true);
+    b.stop();
+}
+
+test "over TLS, a thread publishes in a loop while the client receives" {
+    let b = tlsBroker("tls-loop");
+    let c = tlsClient(b);
+    let other = tlsClient(b);
+    c.connect(); other.connect();
+    // Both ways at once on c's connection: it publishes what `other` checks, and
+    // receives what `other` publishes. Some payloads take more than one TLS record.
+    let n = 300;
+    let body = fn(who: string, i: int) -> string { return "${who}${i}:" + Str.repeat("${i % 10}", i % 10 == 0 ? 40000 : 50); };
+    let toC = new AtomicInt(0); let toOther = new AtomicInt(0); let wrong = new Seen();
+    let check = fn(who: string, count: AtomicInt) -> fn(MqttMessage) {
+        return fn(m: MqttMessage) {
+            // (by the number it carries: MQTT keeps no order between QoS 0 and QoS 1)
+            let t = m.text();
+            let i = Format.toIntOr(Str.slice(t, 1, Str.indexOf(t, ":")), -1);
+            if (t != body(who, i)) { wrong.add("${who}${i}"); }
+            count.increment();
+        };
+    };
+    c.subscribe("to/c", 1, check("o", toC));
+    other.subscribe("to/other", 1, check("c", toOther));
+    let failed = new Seen();
+    let loop = fn(from: MqttClient, topic: string, who: string) -> Thread {
+        return Thread.spawn(fn() {
+            try { for (i in 0..n) { from.publish(topic, body(who, i), i % 2); } } catch (e: Exception) { failed.add(e.message()); }
+        });
+    };
+    let t1 = loop(c, "to/other", "c");
+    let t2 = loop(other, "to/c", "o");
+    t1.join(); t2.join();
+    assertEq("${failed.all()}", "[]");
+    assertEq(eventually(10000, fn() -> bool { return toC.get() == n && toOther.get() == n; }), true);
+    assertEq("${wrong.all()}", "[]");
+    c.disconnect(); other.disconnect();
+    b.stop();
+}
+
+test "over TLS, disconnect from another thread wakes a client that waits to read" {
+    let b = tlsBroker("tls-close");
+    let watcher = tlsClient(b);
+    watcher.connect();
+    watcher.subscribe("wills/#", 1);
+    for (i in 0..5) {
+        // No keep-alive: nothing but disconnect() ends the wait.
+        let c = tlsClient(b, "keepAlive=0");
+        c.options.will = MqttMessage.text("wills/closed", "gone", 1);
+        let lost = new AtomicInt(0);
+        c.onConnectionLost(fn(why: string) { lost.increment(); });
+        c.connect();
+        c.subscribe("quiet", 1);
+        let got = new Seen();
+        let waiting = Thread.spawn(fn() { got.add(c.receive() == null ? "null" : "a message"); });
+        Async.sleepMs(50);
+        let start = Time.monotonicMs();
+        let closer = Thread.spawn(fn() { c.disconnect(); });
+        closer.join(); waiting.join();
+        assertEq(Time.monotonicMs() - start < 2000, true);
+        assertEq("${got.all()} ${lost.get()} ${c.isConnected()}", "[\"null\"] 0 false");
+    }
+    assertEq(watcher.receive(300), null);          // (goodbyes, not cut connections: no will)
+    watcher.disconnect();
     b.stop();
 }
 
@@ -442,6 +518,48 @@ test "no answer: publish times out, and a silent broker is dropped by the keep-a
     k.connect();
     assertEq(eventually(4000, fn() -> bool { return lost.get() == 1; }), true);
     k.disconnect();
+}
+
+test "a connection dropped by one thread fails the others that wait on it, plain and TLS" {
+    let cert = TlsContext.selfSigned("localhost");
+    for (tls in [false, true]) {
+        let options = fn(port: int, query: string) -> MqttOptions {
+            let o = MqttClient.parseUrl((tls ? "mqtts" : "mqtt") + "://localhost:${port}?reconnect=false&" + query);
+            if (tls) { o.tlsContext = TlsContext.client().trustPem(cert.certificatePem()); }
+            return o;
+        };
+        // The keep-alive thread closes it while the reading thread waits: never a PINGRESP.
+        let brokers = new CountDownLatch(2);
+        let lost = new Seen();
+        let port = fakeBroker(connackOk(), fn(s: TcpStream) { while (true) { readPacket(s); } }, tls ? cert : null, brokers);
+        let k = new MqttClient(options(port, "keepAlive=1&timeout=300"));
+        k.onConnectionLost(fn(w: string) { lost.add(w); });
+        k.connect();
+        assertEq(eventually(4000, fn() -> bool { return lost.size() == 1; }), true);
+        assertEq(Str.contains(lost.all()[0], "closed"), true);
+        k.disconnect();
+
+        // The reading thread closes it (a CONNACK out of place) while a publish waits for
+        // room: this broker reads nothing, and stays until the test is over. Without a
+        // keep-alive no timeout would end the write either: only the close does.
+        let over = new CountDownLatch(1);
+        let go = new CountDownLatch(1);
+        let port2 = fakeBroker(connackOk(), fn(s: TcpStream) { go.wait(); Async.sleepMs(300); s.writeBytes(connackOk()); over.wait(); }, tls ? cert : null, brokers);
+        let c = new MqttClient(options(port2, "keepAlive=0"));
+        c.connect();
+        let ended = new Seen();
+        let big = Str.repeat("x", 30000000);
+        Thread.spawn(fn() {
+            go.countDown();
+            try { c.publish("big", big, 0); ended.add("sent"); } catch (e: Exception) { ended.add(e.kind()); }
+        }).detach();
+        assertEq(eventually(20000, fn() -> bool { return ended.size() == 1; }), true);
+        assertEq("${ended.all()}", "[\"NetError\"]");
+        c.disconnect();
+        over.countDown();
+        // (OpenSSL cleans up when the program exits: no thread may still be using it)
+        assertEq(brokers.waitFor(10000), true);
+    }
 }
 
 test "a refused CONNACK and a refused SUBACK are MqttErrors" {
