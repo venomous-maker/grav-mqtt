@@ -6,9 +6,22 @@ compiler versions it builds with.
 
 ## Unreleased
 
-- **Requires a Grav newer than 1.24.0-beta.7:** one with "TLS from several threads" and
-  "`close()` from another thread" in its changelog (`main` from commit `ffed8db`; no version
-  number yet, so `grav.toml` does not say so).
+- **Requires Grav 1.24.0-beta.8**, whose std makes one TLS session safe to use from several
+  threads.
+- **Fixed: every process made up the same client id.** It came from `Random`, which starts from
+  the same seed each time, so two programs that gave no `clientId` took over each other's
+  session. It now comes from `Crypto.randomBytes` (which needs OpenSSL's libcrypto).
+- **Fixed: `disconnect()` could lose the last QoS 0 messages and set off the will** while
+  messages were still arriving: closing then reset the connection. It now ends only the
+  sending side and reads until the broker closes, for `disconnectTimeoutMs` (new in
+  `MqttOptions`, 5 seconds) at most. Messages that had not reached a handler or the inbox by
+  then are dropped, unacknowledged.
+- **Fixed: `disconnect()` hung** when the inbox was full and nobody called `receive()`.
+- **Fixed: `disconnect()` during a reconnect** could leave the new connection open. That
+  connection now gets a goodbye and is closed.
+- Faster: 29% fewer instructions in the benchmark. Packets are taken out of
+  larger reads, and a PUBLISH is built in one buffer. New: `Packet.publish`, `MqttInput`.
+- The constants of `PacketType` and `Packet` are `static const`: they can no longer be assigned.
 - Over TLS, the client leaves the locking of the session to Grav's std. The reading thread no
   longer polls the socket itself or holds the write lock while it reads a packet, so a large
   message that is still arriving does not hold up a publish.

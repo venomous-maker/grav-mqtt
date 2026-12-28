@@ -18,21 +18,21 @@ namespace mqtt {
 
     // Packet types (the high four bits of the first byte).
     class PacketType {
-        static CONNECT: int = 1
-        static CONNACK: int = 2
-        static PUBLISH: int = 3
-        static PUBACK: int = 4
-        static PUBREC: int = 5
-        static PUBREL: int = 6
-        static PUBCOMP: int = 7
-        static SUBSCRIBE: int = 8
-        static SUBACK: int = 9
-        static UNSUBSCRIBE: int = 10
-        static UNSUBACK: int = 11
-        static PINGREQ: int = 12
-        static PINGRESP: int = 13
-        static DISCONNECT: int = 14
-        static AUTH: int = 15
+        static const CONNECT: int = 1
+        static const CONNACK: int = 2
+        static const PUBLISH: int = 3
+        static const PUBACK: int = 4
+        static const PUBREC: int = 5
+        static const PUBREL: int = 6
+        static const PUBCOMP: int = 7
+        static const SUBSCRIBE: int = 8
+        static const SUBACK: int = 9
+        static const UNSUBSCRIBE: int = 10
+        static const UNSUBACK: int = 11
+        static const PINGREQ: int = 12
+        static const PINGRESP: int = 13
+        static const DISCONNECT: int = 14
+        static const AUTH: int = 15
 
         static fn name(t: int) -> string {
             switch (t) {
@@ -161,6 +161,11 @@ namespace mqtt {
         public what: string
 
         constructor(b: Bytes, what: string) { self.b = b; self.at = 0; self.end = b.size(); self.what = what; }
+        // Only bytes [from, to) of `b`: one packet of several in a buffer.
+        constructor(b: Bytes, what: string, from: int, to: int) {
+            if (from < 0 || to < from || to > b.size()) { throw new ValueError("bytes ${from} to ${to} of ${b.size()}"); }
+            self.b = b; self.at = from; self.end = to; self.what = what;
+        }
 
         public fn left() -> int { return self.end - self.at; }
         public fn position() -> int { return self.at; }
@@ -226,7 +231,27 @@ namespace mqtt {
 
     class Packet {
         // The largest remaining length a fixed header can say (four 7-bit bytes).
-        static MAX_REMAINING: long = 268435455
+        static const MAX_REMAINING: long = 268435455
+
+        // A PUBLISH packet, built in one buffer of the right size. `props` is the property
+        // list with its length (null: none), for MQTT 5 only; `id` is left out for QoS 0.
+        static fn publish(topic: string, payload: Bytes, flags: int, id: int, v5: bool, props: Bytes) -> Bytes {
+            let t = topic.length;
+            if (t > 65535) { throw new ValueError("an MQTT string holds at most 65535 bytes (this one has ${t})"); }
+            let withId = (flags & 6) != 0;
+            let n = 2 + (t as long) + (withId ? 2 : 0) + (v5 ? (props == null ? 1 : props.size()) : 0) + (payload.size() as long);
+            if (n > Packet.MAX_REMAINING) { throw new ValueError("an MQTT packet holds at most ${Packet.MAX_REMAINING} bytes (this one ${n})"); }
+            let out = new Bytes();
+            out.reserve((n as int) + 5);
+            out.appendByte((PacketType.PUBLISH << 4) | (flags & 15));
+            Packet.appendVarint(out, n);
+            out.appendUint(t as long, 2);
+            out.appendString(topic);
+            if (withId) { out.appendUint(id as long, 2); }
+            if (v5) { if (props == null) { out.appendByte(0); } else { out.append(props); } }
+            out.append(payload);
+            return out;
+        }
 
         static fn appendVarint(out: Bytes, value: long) {
             if (value < 0 || value > Packet.MAX_REMAINING) { throw new ValueError("an MQTT variable byte integer is 0 to 268435455 (${value})"); }
@@ -385,18 +410,17 @@ namespace mqtt {
             if (n == 0) { return p; }
             if (n > (r.left() as long)) { throw new MqttProtocolError("${r.what}: a property list longer than the packet"); }
             let e = r.narrow(n as int);
-            let seen = new Bytes();
-            seen.reserve(64);
-            for (i in 0..64) { seen.appendByte(0); }
+            let seen: long = 0;                        // a bit for each identifier
             while (r.left() > 0) {
                 let id = r.varint();
-                if (id > 63 || !Str.contains(allowed, "," + "${id}" + ",")) {
+                if (id > 63 || !Packet.lists(allowed, id as int)) {
                     throw new MqttProtocolError("${r.what}: property ${Format.hex(id as int)} is not allowed here");
                 }
                 let k = id as int;
                 if (k != 38 && k != 11) {
-                    if (seen.get(k) != 0) { throw new MqttProtocolError("${r.what}: property ${Format.hex(id as int)} given twice"); }
-                    seen.set(k, 1);
+                    let bit = 1 as long << k;
+                    if ((seen & bit) != 0) { throw new MqttProtocolError("${r.what}: property ${Format.hex(id as int)} given twice"); }
+                    seen = seen | bit;
                 }
                 switch (k) {
                     case 1: p.payloadFormat = Packet.flag(r, r.u8())
@@ -447,6 +471,17 @@ namespace mqtt {
             r.widen(e);
             return p;
         }
+        // Whether `ids` (",1,38,") lists `id`.
+        private static fn lists(ids: string, id: int) -> bool {
+            let v = 0;
+            for (i in 1..ids.length) {
+                let c = ids[i] as int;
+                if (c != 44) { v = v * 10 + c - 48; continue; }
+                if (v == id) { return true; }
+                v = 0;
+            }
+            return false;
+        }
         private static fn flag(r: PacketReader, v: int) -> int {
             if (v > 1) { throw new MqttProtocolError("${r.what}: a property that is 0 or 1 was ${v}"); }
             return v;
@@ -454,10 +489,10 @@ namespace mqtt {
 
         // The property identifiers each packet a broker sends may carry (MQTT 5,
         // section 2.2.2.2), as ",id,id,": checked by readProperties.
-        static CONNACK_PROPS: string = ",17,33,36,37,39,18,34,31,38,40,41,42,19,26,28,21,22,"
-        static PUBLISH_PROPS: string = ",1,2,35,8,9,38,11,3,"
-        static ACK_PROPS: string = ",31,38,"
-        static DISCONNECT_PROPS: string = ",17,31,38,28,"
-        static AUTH_PROPS: string = ",21,22,31,38,"
+        static const CONNACK_PROPS: string = ",17,33,36,37,39,18,34,31,38,40,41,42,19,26,28,21,22,"
+        static const PUBLISH_PROPS: string = ",1,2,35,8,9,38,11,3,"
+        static const ACK_PROPS: string = ",31,38,"
+        static const DISCONNECT_PROPS: string = ",17,31,38,28,"
+        static const AUTH_PROPS: string = ",21,22,31,38,"
     }
 }

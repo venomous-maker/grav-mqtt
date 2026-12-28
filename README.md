@@ -44,11 +44,10 @@ milliseconds (lower is better); memory is peak RSS. See [bench/](bench/) for how
 grav add /path/to/grav-mqtt          # or: grav add github.com/venomous-maker/grav-mqtt
 ```
 
-**Required Grav:** a Grav whose std lets one thread read a TLS connection while another
-writes to it, and lets any thread close it. That is newer than 1.24.0-beta.7 and has no
-version number yet: it is in Grav's `main` from commit `ffed8db`, under "TLS from several
-threads" in the Unreleased section of its changelog. With an older Grav this package still
-builds, but `mqtts://` connections can be corrupted or reset, or hang.
+**Required Grav:** 1.24.0-beta.8 or newer. Its std lets one thread read a TLS connection
+while another writes to it, and lets any thread close it; with an older Grav, `mqtts://`
+connections can be corrupted or reset, or hang. A client id made up for you also needs
+OpenSSL (`libcrypto`) on the machine, as TLS does; give a `clientId` where there is none.
 
 ## Connecting
 
@@ -61,7 +60,7 @@ uses TLS. The port defaults to 1883, or 8883 for TLS. These options are accepted
 
 | option | meaning | default |
 |---|---|---|
-| `clientId` | the client identifier | `grav-` and 12 random hex digits |
+| `clientId` | the client identifier | `grav-` and 12 random hex digits, different in every process |
 | `version` | `4` for MQTT 3.1.1, `5` for MQTT 5.0 | `4` |
 | `keepAlive` | keep-alive interval in seconds; `0` turns it off | `60` |
 | `clean` | `false` resumes the broker's session for this client id | `true` |
@@ -169,8 +168,21 @@ to `reconnectMaxMs` (30 s). Then:
 - **Incoming QoS 2 messages** are delivered once. The client remembers their ids until the
   broker's PUBREL.
 
-`disconnect()` says goodbye, so the broker doesn't publish the will. It stops the
-client's threads and makes waiting calls throw. A client is used for one
+## Disconnecting
+
+`disconnect()` says goodbye, so the broker doesn't publish the will, and then waits until
+the broker has read everything and closed the connection. So the QoS 0 messages published
+just before it reach the broker, even while other messages are still arriving.
+
+- **Time limit:** a broker closes as soon as it reads the goodbye. One that doesn't is
+  waited for at most `disconnectTimeoutMs` (an `MqttOptions` field, 5 seconds by default).
+- **Messages not handed over yet** are dropped: those that had not reached a handler or the
+  inbox. The client doesn't acknowledge them, so with `clean=false` the broker sends the
+  QoS 1 and 2 ones again next time. What is in the inbox stays there for `receive()`.
+- **During a reconnect** it ends that attempt too, and leaves no connection open.
+- **In a handler** it works as anywhere else.
+
+It stops the client's threads and makes waiting calls throw. A client is used for one
 connection's lifetime: make a new one to connect again after `disconnect()`.
 
 ## Threads

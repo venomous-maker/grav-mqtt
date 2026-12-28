@@ -200,6 +200,24 @@ test "URLs" {
     assertEq(Str.startsWith(new MqttClient(MqttClient.parseUrl("mqtt://h")).clientId(), "grav-"), true);
 }
 
+test "a made-up client id owes nothing to Random, which repeats in every process" {
+    let ids = new HashSet<string>();
+    for (i in 0..20) {
+        Random.seed(7);
+        let id = new MqttClient(MqttClient.parseUrl("mqtt://h")).clientId();
+        assertEq("${id.length} ${Str.startsWith(id, "grav-")} ${ids.add(id)}", "17 true true");
+    }
+}
+
+test "a PUBLISH is built with its exact length, properties and identifier included" {
+    let payload = Bytes.fromString("xyz");
+    assertEq(Packet.publish("a/b", payload, 0, 0, false, null).toHex(), "30080003612f6278797a");
+    assertEq(Packet.publish("a/b", payload, 3, 10, false, null).toHex(), "330a0003612f62000a78797a");
+    assertEq(Packet.publish("a/b", payload, 2, 10, true, null).toHex(), "320b0003612f62000a0078797a");
+    assertEq(Packet.publish("a", new Bytes(), 0, 0, true, hex("020101")).toHex(), "3006000161020101");
+    assertEq(throws(fn() { Packet.publish(Str.repeat("t", 65536), payload, 0, 0, false, null); }), true);
+}
+
 // ── against Mosquitto ─────────────────────────────────────────────────────────
 
 test "QoS 0, 1 and 2 reach handlers, the inbox and onMessage, in both versions" {
@@ -473,6 +491,94 @@ test "over TLS, disconnect from another thread wakes a client that waits to read
     b.stop();
 }
 
+test "disconnect loses nothing sent before it, and sets off no will, while messages arrive" {
+    let b = tlsBroker("bye-tls");
+    let plainPort = Net.freePort();
+    let p = new Broker("bye", "allow_anonymous true\nmax_queued_messages 0\n", plainPort);
+    for (tls in [false, true]) {
+        let make = fn(query: string) -> MqttClient {
+            return tls ? tlsClient(b, query) : new MqttClient(quick(p.port, query));
+        };
+        let watcher = make("");
+        let count = new AtomicInt(0);
+        watcher.connect();
+        watcher.subscribe("count/#", 0, fn(m: MqttMessage) { count.increment(); });
+        watcher.subscribe("wills/#", 1);
+        // Two clients that keep c's connection busy the other way.
+        let on = new AtomicBool(true);
+        let flood = new Array<Thread>();
+        for (t in 0..2) {
+            let f = make("");
+            f.connect();
+            flood.push(Thread.spawn(fn() {
+                let body = Str.repeat("f", 500);
+                while (on.get()) { for (i in 0..20) { f.publish("flood", body, 0); } Async.sleepMs(1); }
+                f.disconnect();
+            }));
+        }
+        for (round in 0..8) {
+            let c = make("");
+            c.options.will = MqttMessage.text("wills/bye", "gone", 1);
+            c.connect();
+            c.subscribe("flood", 0, fn(m: MqttMessage) {});
+            Async.sleepMs(20);
+            count.set(0);
+            for (i in 0..1500) { c.publish("count/x", "m${i}", 0); }
+            c.disconnect();
+            eventually(3000, fn() -> bool { return count.get() == 1500; });
+            assertEq("tls ${tls}, round ${round}: ${count.get()}", "tls ${tls}, round ${round}: 1500");
+        }
+        assertEq(watcher.receive(300), null);
+        on.set(false);
+        for (t in flood) { t.join(); }
+        watcher.disconnect();
+    }
+    b.stop(); p.stop();
+}
+
+test "disconnect with a full inbox that nobody empties: no hang, and what is in it stays" {
+    let b = plain();
+    for (qos in [0, 1]) {
+        let o = quick(b.port, "");
+        o.inboxSize = 2;
+        let c = new MqttClient(o);
+        c.connect();
+        c.subscribe("full", qos);
+        let p = MqttClient.open(b.url());
+        for (i in 0..6) { p.publish("full", "m${i}", qos); }
+        assertEq(eventually(3000, fn() -> bool { return c.pendingMessages() == 2; }), true);
+        Async.sleepMs(50);                               // (the reading thread waits for room)
+        let done = new CountDownLatch(1);
+        Thread.spawn(fn() { c.disconnect(); done.countDown(); }).detach();
+        assertEq(done.waitFor(3000), true);
+        assertEq("${c.receive().text()} ${c.receive().text()} ${c.receive() == null}", "m0 m1 true");
+        p.disconnect();
+    }
+    b.stop();
+}
+
+test "disconnect from a handler: what was sent before it arrives, and no will" {
+    let b = plain();
+    let w = MqttClient.open(b.url());
+    let count = new AtomicInt(0);
+    w.subscribe("count", 0, fn(m: MqttMessage) { count.increment(); });
+    w.subscribe("wills/#", 1);
+    let o = quick(b.port, "");
+    o.will = MqttMessage.text("wills/handler", "gone", 1);
+    let c = new MqttClient(o);
+    c.connect();
+    c.subscribe("stop", 1, fn(m: MqttMessage) {
+        for (i in 0..500) { c.publish("count", "x", 0); }
+        c.disconnect();
+    });
+    w.publish("stop", "now", 1);
+    assertEq(c.receive(), null);                         // (disconnected)
+    assertEq(eventually(3000, fn() -> bool { return count.get() == 500; }), true);
+    assertEq(w.receive(300), null);
+    w.disconnect();
+    b.stop();
+}
+
 // ── a broker that misbehaves ──────────────────────────────────────────────────
 
 test "a packet past maxPacketBytes ends the connection before it is read" {
@@ -498,6 +604,117 @@ test "a broker breaking the protocol is dropped" {
         assertEq("${bad} ${eventually(3000, fn() -> bool { return why.size() == 1; })}", "${bad} true");
         c.disconnect();
     }
+}
+
+test "packets that come in pieces, and many in one piece" {
+    let big = Str.repeat("z", 40000);
+    let port = fakeBroker(connackOk(), fn(s: TcpStream) {
+        let one = Packet.publish("p/1", Bytes.fromString("one"), 0, 0, false, null);
+        for (i in 0..one.size()) { s.writeBytes(one.slice(i, i + 1)); Async.sleepMs(1); }
+        let many = new Bytes();
+        for (i in 0..1000) { many.append(Packet.publish("p/many", Bytes.fromString("${i}"), 0, 0, false, null)); }
+        many.append(Packet.publish("p/big", Bytes.fromString(big), 0, 0, false, null));
+        many.append(Packet.publish("p/last", new Bytes(), 0, 0, false, null));
+        s.writeBytes(many);
+        s.readBytes(1);
+    });
+    let c = new MqttClient(quick(port));
+    c.connect();
+    assertEq(c.receive(3000).text(), "one");
+    let bad = 0;
+    for (i in 0..1000) { let m = c.receive(3000); if (m == null || m.text() != "${i}") { bad += 1; } }
+    assertEq(bad, 0);
+    assertEq(c.receive(3000).text() == big, true);
+    let last = c.receive(3000);
+    assertEq("${last.topic} ${last.payload.size()}", "p/last 0");
+    c.disconnect();
+}
+
+test "disconnect waits for a broker that does not close only as long as it may" {
+    let over = new CountDownLatch(1);
+    let ended = new CountDownLatch(1);
+    // Goes on sending after the goodbye, and never closes.
+    let port = fakeBroker(connackOk(), fn(s: TcpStream) {
+        while (!over.waitFor(5)) { s.writeBytes(Packet.publish("x", Bytes.fromString("y"), 0, 0, false, null)); }
+    }, null, ended);
+    let o = quick(port);
+    o.disconnectTimeoutMs = 300;
+    let c = new MqttClient(o);
+    c.onMessage(fn(m: MqttMessage) {});
+    c.connect();
+    let start = Time.monotonicMs();
+    c.disconnect();
+    let took = Time.monotonicMs() - start;
+    assertEq("${took >= 290} ${took < 2000}", "true true");
+    over.countDown();
+    assertEq(ended.waitFor(5000), true);
+}
+
+test "disconnect during a reconnect: the new connection gets a goodbye and is closed" {
+    let l = TcpListener.bind("127.0.0.1", 0);
+    let asked = new CountDownLatch(1);
+    let stopped = new CountDownLatch(1);
+    let seen = new Seen();
+    let broker = Thread.spawn(fn() {
+        let first = l.accept();
+        readPacket(first);
+        first.writeBytes(connackOk());
+        first.close();                                   // lost: the client connects again
+        let s = l.accept();
+        s.setTimeoutMs(3000);
+        readPacket(s);
+        asked.countDown();
+        stopped.wait();
+        Async.sleepMs(100);                              // (disconnect() is under way)
+        s.writeBytes(connackOk());
+        try {
+            seen.add(readPacket(s).toHex());
+            seen.add(s.readBytes(1).isEmpty() ? "end" : "more");
+        } catch (e: Exception) { seen.add(e.kind()); }
+        s.close();
+    });
+    let o = quick(l.port());
+    o.autoReconnect = true;
+    o.reconnectMinMs = 10;
+    let c = new MqttClient(o);
+    let lost = new AtomicInt(0);
+    c.onConnectionLost(fn(why: string) { lost.increment(); });
+    c.connect();
+    assertEq(asked.waitFor(3000), true);
+    let t = Thread.spawn(fn() { stopped.countDown(); c.disconnect(); });
+    t.join();
+    assertEq(c.isConnected(), false);
+    broker.join();
+    // (e0: DISCONNECT, whose body is empty)
+    assertEq("${seen.all()} ${lost.get()}", "[\"e0\", \"end\"] 1");
+    l.close();
+
+    // Waiting for a CONNACK that never comes: given up when the time is up.
+    let l2 = TcpListener.bind("127.0.0.1", 0);
+    let asked2 = new CountDownLatch(1);
+    let broker2 = Thread.spawn(fn() {
+        let first = l2.accept();
+        readPacket(first);
+        first.writeBytes(connackOk());
+        first.close();
+        let s = l2.accept();
+        readPacket(s);
+        asked2.countDown();
+        s.readBytes(1);                                  // (until the client hangs up)
+        s.close();
+    });
+    let o2 = quick(l2.port());
+    o2.autoReconnect = true;
+    o2.reconnectMinMs = 10;
+    o2.disconnectTimeoutMs = 300;
+    let c2 = new MqttClient(o2);
+    c2.connect();
+    assertEq(asked2.waitFor(3000), true);
+    let start = Time.monotonicMs();
+    c2.disconnect();
+    assertEq(Time.monotonicMs() - start < 2000, true);
+    broker2.join();
+    l2.close();
 }
 
 test "no answer: publish times out, and a silent broker is dropped by the keep-alive" {
