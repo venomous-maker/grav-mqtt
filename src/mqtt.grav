@@ -1,0 +1,29 @@
+// mqtt.grav — MQTT for Grav: a client for MQTT 3.1.1 and 5.0 brokers
+// (Mosquitto, EMQX, HiveMQ, AWS IoT, ...), over TCP or TLS, in pure Grav.
+//
+//   import "grav-mqtt"
+//   use mqtt.*
+//
+//   let c = MqttClient.open("mqtt://localhost:1883")
+//   c.subscribe("sensors/#", 1, fn(m: MqttMessage) { print("${m.topic} ${m.text()}") })
+//   c.publish("sensors/door", "open", 1)
+//
+// Topic.matches(filter, topic) and Topic.check(...) are here for code that
+// routes messages itself.
+import "std"
+import "packet.grav"
+import "client.grav"
+
+namespace mqtt {
+
+    // Topic names and filters.
+    class Topic {
+        // Whether topic name `topic` matches filter `filter` ('+' one level, '#' the
+        // rest; a wildcard first does not match a "$" topic such as $SYS/...).
+        static fn matches(filter: string, topic: string) -> bool { return Packet.matches(filter, topic); }
+        // ValueError unless `topic` is a topic name one may publish to.
+        static fn checkName(topic: string) { Packet.checkTopic(topic); }
+        // ValueError unless `filter` is a valid topic filter.
+        static fn checkFilter(filter: string) { Packet.checkFilter(filter); }
+    }
+}

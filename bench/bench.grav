@@ -1,0 +1,35 @@
+// The same work as bench.py (paho-mqtt), against the same local broker:
+//   grav bench.grav --release -o mqtt_bench --emit bin && ./mqtt_bench PORT   (or MQTT_PORT=PORT)
+// Prints the milliseconds for: N QoS 0 messages published and all received by a
+// second client; M QoS 1 publishes, each waiting for its PUBACK; M QoS 2
+// publishes, each waiting for its PUBCOMP.
+import "std"
+import "../src/mqtt.grav"
+use mqtt.*
+
+fn main() {
+    let port = Format.toIntOr(argc() > 1 ? argv(1) : OS.getEnvOr("MQTT_PORT", "1883"), 1883);
+    let n = 20000;
+    let m = 2000;
+    let url = "mqtt://127.0.0.1:${port}";
+    let payload = Str.repeat("x", 64);
+    let sub = MqttClient.open(url);
+    let pub = MqttClient.open(url);
+    let got = new AtomicInt(0);
+    let done = new CountDownLatch(1);
+    sub.subscribe("bench/q0", 0, fn(msg: MqttMessage) { if (got.increment() == (n as long)) { done.countDown(); } });
+    let t0 = Time.monotonicMs();
+    for (i in 0..n) { pub.publish("bench/q0", payload, 0); }
+    done.waitFor(60000);
+    let q0 = Time.monotonicMs() - t0;
+    let t1 = Time.monotonicMs();
+    for (i in 0..m) { pub.publish("bench/q1", payload, 1); }
+    let q1 = Time.monotonicMs() - t1;
+    let t2 = Time.monotonicMs();
+    for (i in 0..m) { pub.publish("bench/q2", payload, 2); }
+    let q2 = Time.monotonicMs() - t2;
+    if (got.get() != (n as long)) { eprint("received ${got.get()} of ${n}"); }
+    print("${q0} ${q1} ${q2}");
+    pub.disconnect();
+    sub.disconnect();
+}

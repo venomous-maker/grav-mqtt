@@ -1,0 +1,1113 @@
+// client.grav — an MQTT client: one connection to a broker, MQTT 3.1.1 or 5.0,
+// over TCP or TLS.
+//
+//   let c = MqttClient.open("mqtt://localhost:1883?clientId=sensor-7")
+//   c.subscribe("rooms/+/temperature", 1, fn(m: MqttMessage) { print("${m.topic}: ${m.text()}") })
+//   c.publish("rooms/kitchen/temperature", "21.5", 1)
+//   c.disconnect()
+//
+// After connecting, a thread of the client's own reads everything the broker
+// sends: it answers acknowledgements, hands each message to the handlers of the
+// subscriptions it matches (or to onMessage, or to the inbox that receive()
+// takes from), and reconnects when the connection drops. A second thread sends
+// PINGREQ when the connection has been quiet for the keep-alive interval, and
+// drops a connection whose broker stopped answering.
+//
+// publish() with QoS 1 or 2, subscribe() and unsubscribe() wait for the broker's
+// answer (up to timeoutMs). A QoS 1 or 2 message whose connection drops is sent
+// again, marked DUP, once the client reconnects; subscriptions are made again
+// when the broker kept no session.
+import "std"
+import "std/net"
+import "packet.grav"
+
+%{
+#include <sys/socket.h>
+#include <poll.h>
+#include <errno.h>
+%}
+
+namespace mqtt {
+
+    // The broker refused something: a CONNACK, SUBACK, PUBACK, PUBREC or
+    // UNSUBACK with a failing reason code, or a DISCONNECT.
+    class MqttError extends Exception {
+        // The reason code (MQTT 5's, or 3.1.1's CONNACK return code; 0x80 for a
+        // 3.1.1 SUBACK failure).
+        public code: int
+        constructor(message: string, code: int) { super(message); self.code = code; }
+        public fn kind() -> string { return "MqttError"; }
+    }
+
+    // A message: published, or received from a subscription.
+    class MqttMessage {
+        public topic: string
+        public payload: Bytes
+        // 0 at most once, 1 at least once, 2 exactly once.
+        public qos: int
+        // Kept by the broker as the topic's last message, sent to each new subscriber.
+        public retain: bool
+        // Received: the broker may have sent it before (QoS 1 and 2).
+        public dup: bool
+        // MQTT 5 properties (content type, response topic, user properties, ...); null
+        // when there are none.
+        public properties: MqttProperties
+
+        constructor(topic: string, payload: Bytes, qos: int = 0, retain: bool = false) {
+            self.topic = topic; self.payload = payload; self.qos = qos; self.retain = retain;
+            self.dup = false; self.properties = null;
+        }
+        // A message whose payload is `text` (UTF-8).
+        static fn text(topic: string, text: string, qos: int = 0, retain: bool = false) -> MqttMessage {
+            return new MqttMessage(topic, Bytes.fromString(text), qos, retain);
+        }
+        // The payload as text.
+        public fn text() -> string { return self.payload.toString(); }
+        // The payload parsed as JSON (ValueError when it is not JSON).
+        public fn json() -> JsonValue { return Json.parse(self.payload.toString()); }
+        // The MQTT 5 properties, made when first asked for.
+        public fn props() -> MqttProperties {
+            if (self.properties == null) { self.properties = new MqttProperties(); }
+            return self.properties;
+        }
+        public fn toString() -> string { return "${self.topic} (QoS ${self.qos}${self.retain ? ", retained" : ""}): ${self.payload.size()} bytes"; }
+    }
+
+    // A subscription: a topic filter, the QoS to receive at, MQTT 5's options,
+    // and the handler its messages go to (null: onMessage, or the inbox).
+    class MqttSubscription {
+        public filter: string
+        public qos: int = 0
+        // MQTT 5: not sent this client's own messages back.
+        public noLocal: bool = false
+        // MQTT 5: messages keep the retain flag they were published with.
+        public retainAsPublished: bool = false
+        // MQTT 5: 0 send retained messages, 1 only for a new subscription, 2 never.
+        public retainHandling: int = 0
+        public handler: fn(MqttMessage) = null
+        // What the broker granted (after subscribe).
+        public granted: int = -1
+        constructor(filter: string, qos: int = 0) { self.filter = filter; self.qos = qos; }
+    }
+
+    // How to reach a broker and behave on the connection: parsed from a URL (see
+    // MqttClient.parseUrl), or built by hand.
+    class MqttOptions {
+        public host: string = "127.0.0.1"
+        public port: int = 1883
+        public tls: bool = false
+        // For TLS: null checks the broker against the system's certificate
+        // authorities (TlsContext.client()); give one with trustFile(...) for your own.
+        public tlsContext: TlsContext = null
+        // "" makes one up ("grav-" and 12 random hex digits), kept for reconnects.
+        public clientId: string = ""
+        public username: string = ""
+        public password: string = ""
+        // 4 for MQTT 3.1.1, 5 for MQTT 5.0.
+        public version: int = 4
+        // Seconds; 0 turns keep-alive off.
+        public keepAliveSeconds: int = 60
+        // Start with no session (3.1.1's clean session). false resumes the broker's
+        // session for this client id: its subscriptions and queued messages.
+        public cleanStart: bool = true
+        // MQTT 5: how long the broker keeps the session after a disconnect (seconds;
+        // 0 ends it with the connection, 4294967295 never).
+        public sessionExpirySeconds: long = 0
+        public connectTimeoutMs: int = 10000
+        // How long publish (QoS 1, 2), subscribe and unsubscribe wait for the broker.
+        public timeoutMs: int = 10000
+        // Reconnect when the connection drops, waiting reconnectMinMs at first and
+        // twice as long each time after, up to reconnectMaxMs.
+        public autoReconnect: bool = true
+        public reconnectMinMs: int = 1000
+        public reconnectMaxMs: int = 30000
+        // The largest packet accepted from the broker (MQTT 5 tells the broker).
+        // A larger one ends the connection.
+        public maxPacketBytes: int = 16777216
+        // QoS 1 and 2 messages sent and not yet acknowledged, at most (lowered to
+        // what an MQTT 5 broker allows).
+        public maxInflight: int = 65535
+        // Messages kept for receive() while nobody takes them; the broker waits
+        // (TCP backpressure) once it is full.
+        public inboxSize: int = 1024
+        // Sent by the broker if this client disappears without disconnect().
+        public will: MqttMessage = null
+        // MQTT 5: the will's delay in seconds (-1: none).
+        public willDelaySeconds: long = -1
+        // MQTT 5: user properties for CONNECT.
+        public userProperties: Array<MqttUserProperty> = null
+    }
+
+    // An operation waiting for the broker's answer.
+    class MqttPending {
+        public id: int
+        // 1 PUBACK, 2 PUBREC, 3 PUBCOMP, 4 SUBACK, 5 UNSUBACK
+        public waitFor: int
+        // What to send again after a reconnect (PUBLISH, then PUBREL).
+        public packet: Bytes
+        public seq: long
+        public latch: CountDownLatch = new CountDownLatch(1)
+        public done: bool = false
+        public code: int = 0
+        public codes: Array<int> = null
+        public error: string = ""
+        public reason: string = ""
+        // Nobody waits (subscriptions made again after a reconnect).
+        public background: bool = false
+        // Nobody waits, but it is sent again after a reconnect (a publish made by a
+        // handler, on the reading thread); a refusal goes to onError.
+        public detached: bool = false
+        public what: string = ""
+        constructor(id: int, waitFor: int, packet: Bytes, seq: long) {
+            self.id = id; self.waitFor = waitFor; self.packet = packet; self.seq = seq;
+        }
+    }
+
+    class MqttClient {
+        public options: MqttOptions
+        private conn: TcpStream = null
+        private writeLock: Mutex = new Mutex()
+        private state: Mutex = new Mutex()
+        private pending: HashMap<int, MqttPending> = new HashMap<int, MqttPending>()
+        private nextId: int = 0
+        private seq: long = 0
+        // QoS 2 messages received, PUBREC sent, PUBREL not yet come.
+        private received2: HashSet<int> = new HashSet<int>()
+        private subs: Array<MqttSubscription> = new Array<MqttSubscription>()
+        private inbox: Channel<MqttMessage>
+        private connected: AtomicBool = new AtomicBool(false)
+        private stopping: AtomicBool = new AtomicBool(false)
+        private started: bool = false
+        private delivering: AtomicBool = new AtomicBool(false)
+        private lastSent: AtomicLong = new AtomicLong(0)
+        private lastRecv: AtomicLong = new AtomicLong(0)
+        private pingSince: AtomicLong = new AtomicLong(0)
+        private stopLatch: CountDownLatch = new CountDownLatch(1)
+        private reader: Thread = null
+        private pinger: Thread = null
+        private readerId: AtomicLong = new AtomicLong(0)
+        // Guards `conn` itself (who holds it). `writeLock` is held while a packet is
+        // written, and, over TLS, while one is read: OpenSSL does not take a read and
+        // a write on one connection at the same time.
+        private connLock: Mutex = new Mutex()
+        private inflight: Semaphore = null
+        private hadSession: AtomicBool = new AtomicBool(false)
+        private connack: MqttProperties = new MqttProperties()
+        private keepAliveMs: AtomicLong = new AtomicLong(0)
+        private brokerMaxQos: AtomicInt = new AtomicInt(2)
+        private brokerRetain: AtomicBool = new AtomicBool(true)
+        private brokerMaxPacket: AtomicLong = new AtomicLong(268435460)
+        private messageHandler: fn(MqttMessage) = null
+        private connectHandler: fn(bool) = null
+        private lostHandler: fn(string) = null
+        private errorHandler: fn(string, Exception) = null
+
+        constructor(options: MqttOptions) {
+            if (options.version != 4 && options.version != 5) { throw new ValueError("MQTT version is 4 (3.1.1) or 5 (5.0), not ${options.version}"); }
+            if (options.keepAliveSeconds < 0 || options.keepAliveSeconds > 65535) { throw new ValueError("keepAliveSeconds is 0 to 65535"); }
+            if (options.maxPacketBytes < 16) { throw new ValueError("maxPacketBytes is at least 16"); }
+            if (options.clientId == "") { options.clientId = MqttClient.makeClientId(); }
+            self.options = options;
+            self.inbox = new Channel<MqttMessage>(options.inboxSize < 1 ? 1 : options.inboxSize);
+        }
+
+        // Connects to the broker at `url` (see parseUrl).
+        static fn open(url: string) -> MqttClient {
+            let c = new MqttClient(MqttClient.parseUrl(url));
+            c.connect();
+            return c;
+        }
+
+        // "mqtt://[user[:password]@]host[:port][?options]", or "mqtts://..." for TLS
+        // (port 1883, or 8883). Options: clientId, version (4 or 5), keepAlive
+        // (seconds), clean (true/false), sessionExpiry (seconds), timeout and
+        // connectTimeout (ms), reconnect (true/false).
+        static fn parseUrl(url: string) -> MqttOptions {
+            let sep = Str.indexOf(url, "://");
+            let scheme = sep < 0 ? "" : Str.lower(url[..sep]);
+            if (scheme != "mqtt" && scheme != "mqtts" && scheme != "tcp" && scheme != "ssl") {
+                throw new ValueError("not an MQTT URL (mqtt://[user:password@]host:port?clientId=...): " + url);
+            }
+            let o = new MqttOptions();
+            o.tls = scheme == "mqtts" || scheme == "ssl";
+            o.port = o.tls ? 8883 : 1883;
+            let rest = url[sep + 3..];
+            let q = Str.indexOf(rest, "?");
+            let query = "";
+            if (q >= 0) { query = rest[q + 1..]; rest = rest[..q]; }
+            let slash = Str.indexOf(rest, "/");
+            let authority = slash >= 0 ? rest[..slash] : rest;
+            let at = Str.lastIndexOf(authority, "@");
+            if (at >= 0) {
+                let info = authority[..at];
+                authority = authority[at + 1..];
+                let colon = Str.indexOf(info, ":");
+                if (colon >= 0) { o.username = Url.decode(info[..colon]); o.password = Url.decode(info[colon + 1..]); }
+                else { o.username = Url.decode(info); }
+            }
+            let close = Str.lastIndexOf(authority, "]");
+            let colon = Str.lastIndexOf(authority, ":");
+            if (colon > close) {
+                o.port = Format.toIntOr(authority[colon + 1..], -1);
+                if (o.port <= 0 || o.port > 65535) { throw new ValueError("bad port in MQTT URL: " + url); }
+                authority = authority[..colon];
+            }
+            if (Str.startsWith(authority, "[") && Str.endsWith(authority, "]")) { authority = authority[1..authority.length - 1]; }
+            if (authority != "") { o.host = authority; }
+            for (pair in Str.split(query, "&")) {
+                if (pair == "") { continue; }
+                let eq = Str.indexOf(pair, "=");
+                let key = eq >= 0 ? pair[..eq] : pair;
+                let value = eq >= 0 ? Url.decode(pair[eq + 1..]) : "";
+                switch (key) {
+                    case "clientId": o.clientId = value
+                    case "version": o.version = Format.toIntOr(value, -1)
+                    case "keepAlive": o.keepAliveSeconds = Format.toIntOr(value, -1)
+                    case "clean": o.cleanStart = value != "false" && value != "0"
+                    case "sessionExpiry": o.sessionExpirySeconds = Format.toLongOr(value, -1)
+                    case "timeout": o.timeoutMs = Format.toIntOr(value, o.timeoutMs)
+                    case "connectTimeout": o.connectTimeoutMs = Format.toIntOr(value, o.connectTimeoutMs)
+                    case "reconnect": o.autoReconnect = value != "false" && value != "0"
+                    default: throw new ValueError("unknown MQTT URL option '" + key + "' (clientId, version, keepAlive, clean, sessionExpiry, timeout, connectTimeout, reconnect): " + url)
+                }
+            }
+            return o;
+        }
+
+        private static fn makeClientId() -> string {
+            let sb = new StringBuilder();
+            sb.append("grav-");
+            let digits = "0123456789abcdef";
+            for (i in 0..12) { sb.appendChar(digits[Random.nextInt(0, 15)] as int); }
+            return sb.toString();
+        }
+
+        // ── handlers ─────────────────────────────────────────────────────────────
+        // Called (on the client's reading thread) for each message no subscription
+        // handler took. Without it, such messages wait in the inbox for receive().
+        public fn onMessage(h: fn(MqttMessage)) -> MqttClient { self.messageHandler = h; return self; }
+        // Called after each connect and reconnect, with whether the broker resumed a session.
+        public fn onConnect(h: fn(bool)) -> MqttClient { self.connectHandler = h; return self; }
+        // Called when the connection drops, with why (before any reconnect).
+        public fn onConnectionLost(h: fn(string)) -> MqttClient { self.lostHandler = h; return self; }
+        // Called when one of the handlers above throws, with where and what (by
+        // default it is printed to standard error). The client goes on either way.
+        public fn onError(h: fn(string, Exception)) -> MqttClient { self.errorHandler = h; return self; }
+        private fn failed(where: string, e: Exception) {
+            if (self.errorHandler != null) {
+                try { self.errorHandler(where, e); return; } catch (e2: Exception) { eprint("grav-mqtt: onError threw: ${e2.message()}"); }
+            }
+            eprint("grav-mqtt: ${where} threw ${e.kind()}: ${e.message()}");
+        }
+
+        // ── state ────────────────────────────────────────────────────────────────
+        public fn isConnected() -> bool { return self.connected.get(); }
+        // Whether the broker resumed a session on the last connect.
+        public fn sessionPresent() -> bool { return self.hadSession.get(); }
+        // The client id (the broker's own, when an MQTT 5 broker assigned one).
+        public fn clientId() -> string { return self.options.clientId; }
+        // What an MQTT 5 broker said about itself in CONNACK (limits, assigned id, ...).
+        public fn brokerProperties() -> MqttProperties {
+            self.state.lock();
+            let p = self.connack;
+            self.state.unlock();
+            return p;
+        }
+        // The subscriptions made, in order.
+        public fn subscriptions() -> Array<MqttSubscription> {
+            self.state.lock();
+            let out = self.subs.copy();
+            self.state.unlock();
+            return out;
+        }
+
+        // ── connecting ───────────────────────────────────────────────────────────
+        // Connects (once: StateError the second time), and starts the client's
+        // threads. Returns whether the broker resumed a session. MqttError when the
+        // broker refuses (bad credentials, ...), NetError when it cannot be reached.
+        public fn connect() -> bool {
+            if (self.started) { throw new StateError("this MqttClient has connected already (it reconnects by itself)"); }
+            self.connectOnce();
+            self.started = true;
+            self.reader = Thread.spawn("mqtt-read", fn() { self.readLoop(); });
+            if (self.keepAliveMs.get() > 0) { self.pinger = Thread.spawn("mqtt-ping", fn() { self.pingLoop(); }); }
+            if (self.connectHandler != null) { try { self.connectHandler(self.hadSession.get()); } catch (e: Exception) { self.failed("onConnect", e); } }
+            return self.hadSession.get();
+        }
+
+        private fn openSocket() -> TcpStream {
+            let o = self.options;
+            if (o.tls) {
+                let ctx = o.tlsContext != null ? o.tlsContext : TlsContext.client();
+                return Tls.connect(o.host, o.port, ctx, o.connectTimeoutMs);
+            }
+            return TcpStream.connect(o.host, o.port, o.connectTimeoutMs);
+        }
+
+        // Opens the socket and does the CONNECT / CONNACK exchange. Leaves the
+        // client connected, or throws with the socket closed.
+        private fn connectOnce() {
+            let o = self.options;
+            let c = self.openSocket();
+            try {
+                c.setNoDelay(true);
+                c.setTimeoutMs(o.connectTimeoutMs);
+                c.writeBytes(self.connectPacket());
+                let first = c.readExactly(1).get(0);
+                if ((first >> 4) != PacketType.CONNACK || (first & 15) != 0) {
+                    throw new MqttProtocolError("the broker answered CONNECT with ${PacketType.name(first >> 4)}");
+                }
+                let body = self.readBody(c, "CONNACK");
+                let r = new PacketReader(body, "CONNACK");
+                let flags = r.u8();
+                if ((flags & 254) != 0) { throw new MqttProtocolError("CONNACK: reserved flags set"); }
+                let code = r.u8();
+                let props = new MqttProperties();
+                if (o.version == 5 && r.left() > 0) { props = Packet.readProperties(r, Packet.CONNACK_PROPS); }
+                r.done();
+                if (code != 0) { throw new MqttError(Reason.connack(code, o.version, props.reasonString), code); }
+                let present = (flags & 1) == 1;
+                if (present && o.cleanStart) { throw new MqttProtocolError("CONNACK: a session present for a clean start"); }
+                self.state.lock();
+                self.connack = props;
+                self.state.unlock();
+                if (props.assignedClientId != "") { o.clientId = props.assignedClientId; }
+                let ka = props.serverKeepAlive >= 0 ? props.serverKeepAlive : o.keepAliveSeconds;
+                let kaMs = (ka as long) * 1000;
+                self.keepAliveMs.set(kaMs);
+                self.brokerMaxQos.set(props.maximumQos >= 0 ? props.maximumQos : 2);
+                self.brokerRetain.set(props.retainAvailable != 0);
+                self.brokerMaxPacket.set(props.maximumPacketSize > 0 ? props.maximumPacketSize : 268435460);
+                if (self.inflight == null) {
+                    let n = o.maxInflight < 1 ? 1 : o.maxInflight;
+                    if (props.receiveMaximum > 0 && props.receiveMaximum < n) { n = props.receiveMaximum; }
+                    self.inflight = new Semaphore(n);
+                }
+                // A dead broker is noticed by the keep-alive; a socket wait bounds the rest.
+                c.setTimeoutMs(self.readWaitMs());
+                self.hadSession.set(present);
+            } catch (e: Exception) {
+                c.close();
+                throw e;
+            }
+            self.connLock.lock();
+            self.conn = c;
+            self.connLock.unlock();
+            let now = Time.monotonicMs();
+            self.lastSent.set(now);
+            self.lastRecv.set(now);
+            self.pingSince.set(0);
+            self.connected.set(true);
+        }
+
+        private fn connectPacket() -> Bytes {
+            let o = self.options;
+            let w = new PacketWriter();
+            w.str("MQTT").u8(o.version);
+            let flags = 0;
+            if (o.username != "") { flags = flags | 128; }
+            if (o.password != "") { flags = flags | 64; }
+            if (o.will != null) {
+                Packet.checkTopic(o.will.topic);
+                if (o.will.qos < 0 || o.will.qos > 2) { throw new ValueError("a will's QoS is 0, 1 or 2"); }
+                flags = flags | 4 | (o.will.qos << 3) | (o.will.retain ? 32 : 0);
+            }
+            if (o.cleanStart) { flags = flags | 2; }
+            w.u8(flags).u16(o.keepAliveSeconds);
+            if (o.version == 5) {
+                let p = new MqttProperties();
+                if (o.sessionExpirySeconds > 0) { p.sessionExpiry = o.sessionExpirySeconds; }
+                p.maximumPacketSize = o.maxPacketBytes as long;
+                if (o.inboxSize > 0 && o.inboxSize < 65535) { p.receiveMaximum = -1; }
+                p.userProperties = o.userProperties;
+                Packet.writeProperties(w, p);
+            }
+            w.str(o.clientId);
+            if (o.will != null) {
+                if (o.version == 5) {
+                    let wp = o.will.properties != null ? o.will.properties : new MqttProperties();
+                    let delay = wp.willDelay;
+                    if (o.willDelaySeconds >= 0) { wp.willDelay = o.willDelaySeconds; }
+                    Packet.writeProperties(w, wp);
+                    wp.willDelay = delay;
+                }
+                w.str(o.will.topic).bin(o.will.payload);
+            }
+            if (o.username != "") { w.str(o.username); }
+            if (o.password != "") { w.bin(Bytes.fromString(o.password)); }
+            return w.packet(PacketType.CONNECT, 0);
+        }
+
+        // Reads a packet's remaining length and body, after its first byte.
+        private fn readBody(c: TcpStream, what: string) -> Bytes {
+            let n: long = 0;
+            let shift = 0;
+            let i = 0;
+            while (true) {
+                if (i == 4) { throw new MqttProtocolError("${what}: a remaining length longer than four bytes"); }
+                let d = c.readExactly(1).get(0);
+                if (i > 0 && d == 0) { throw new MqttProtocolError("${what}: a remaining length not in its shortest form"); }
+                n = n | (((d & 127) as long) << shift);
+                i += 1;
+                if ((d & 128) == 0) { break; }
+                shift += 7;
+            }
+            if (n > (self.options.maxPacketBytes as long)) {
+                throw new MqttProtocolError("${what}: a packet of ${n} bytes, past maxPacketBytes (${self.options.maxPacketBytes})");
+            }
+            if (n == 0) { return new Bytes(); }
+            return c.readExactly(n as int);
+        }
+
+        // ── sending ──────────────────────────────────────────────────────────────
+        // One packet, whole, in one write: NetError when not connected.
+        private fn send(b: Bytes) {
+            if (b.size() as long > self.brokerMaxPacket.get()) {
+                throw new ValueError("a packet of ${b.size()} bytes, past the broker's Maximum Packet Size (${self.brokerMaxPacket.get()})");
+            }
+            self.writeLock.lock();
+            try {
+                let c = self.current();
+                if (c == null || !self.connected.get()) { throw new NetError("not connected to the MQTT broker"); }
+                c.writeBytes(b);
+                self.lastSent.set(Time.monotonicMs());
+            } finally { self.writeLock.unlock(); }
+        }
+
+        // A free packet identifier (1 to 65535), taken under `state`.
+        private fn takeId() -> int {
+            for (k in 0..65535) {
+                self.nextId = self.nextId >= 65535 ? 1 : self.nextId + 1;
+                if (!self.pending.containsKey(self.nextId)) { return self.nextId; }
+            }
+            throw new StateError("all 65535 MQTT packet identifiers are in use");
+        }
+
+        // Publishes `payload` (text) to `topic`. With QoS 1 or 2, returns once the
+        // broker has it (PUBACK, or PUBCOMP): MqttError when it refuses (MQTT 5),
+        // TimeoutError after timeoutMs.
+        public fn publish(topic: string, payload: string, qos: int = 0, retain: bool = false) {
+            self.publishMessage(new MqttMessage(topic, Bytes.fromString(payload), qos, retain));
+        }
+        // The same with a binary payload.
+        public fn publishBytes(topic: string, payload: Bytes, qos: int = 0, retain: bool = false) {
+            self.publishMessage(new MqttMessage(topic, payload, qos, retain));
+        }
+        // Publishes `m`, MQTT 5 properties included.
+        public fn publishMessage(m: MqttMessage) {
+            Packet.checkTopic(m.topic);
+            if (m.qos < 0 || m.qos > 2) { throw new ValueError("QoS is 0, 1 or 2, not ${m.qos}"); }
+            let maxQos = self.brokerMaxQos.get() as int;
+            if (m.qos > maxQos) { throw new MqttError("the broker takes QoS ${maxQos} at most", 155); }
+            if (m.retain && !self.brokerRetain.get()) { throw new MqttError("the broker does not keep retained messages", 154); }
+            if (m.qos == 0) {
+                self.send(self.publishPacket(m, 0));
+                return;
+            }
+            self.inflight.acquire();
+            let p: MqttPending = null;
+            try {
+                self.state.lock();
+                try {
+                    let id = self.takeId();
+                    self.seq += 1;
+                    p = new MqttPending(id, m.qos == 1 ? 1 : 2, self.publishPacket(m, id), self.seq);
+                    self.pending.put(id, p);
+                } finally { self.state.unlock(); }
+                try {
+                    self.send(p.packet);
+                } catch (e: NetError) {
+                    // Sent after the reconnect; without one, it fails now.
+                    if (!self.options.autoReconnect || self.stopping.get() || !self.started) { self.forget(p); throw e; }
+                }
+                if (self.onReader()) {
+                    // A handler, on the reading thread, which alone reads the answer:
+                    // waiting here would wait for itself.
+                    p.detached = true;
+                    p.what = "PUBLISH to ${m.topic}";
+                    return;
+                }
+                self.await(p, "PUBLISH to ${m.topic}");
+            } finally { self.inflight.release(); }
+        }
+
+        private fn publishPacket(m: MqttMessage, id: int) -> Bytes {
+            let w = new PacketWriter();
+            w.str(m.topic);
+            if (m.qos > 0) { w.u16(id); }
+            if (self.options.version == 5) { Packet.writeProperties(w, m.properties); }
+            w.raw(m.payload);
+            return w.packet(PacketType.PUBLISH, (m.qos << 1) | (m.retain ? 1 : 0));
+        }
+
+        // Waits for `p`'s answer; throws its failure.
+        private fn await(p: MqttPending, what: string) {
+            if (!p.latch.waitFor(self.options.timeoutMs)) {
+                self.forget(p);
+                if (!p.done) { throw new TimeoutError("${what}: no answer from the MQTT broker in ${self.options.timeoutMs} ms"); }
+            }
+            if (p.error != "") { throw new NetError("${what}: ${p.error}"); }
+            if (p.code >= 128) { throw new MqttError("${what}: ${Reason.text(p.code, p.reason)}", p.code); }
+        }
+        private fn forget(p: MqttPending) {
+            self.state.lock();
+            if (self.pending.getOr(p.id, null) == p) { self.pending.remove(p.id); }
+            self.state.unlock();
+        }
+        // Ends `p` (under `state`, taken from `pending` already).
+        private fn finish(p: MqttPending, code: int, reason: string) {
+            p.code = code; p.reason = reason; p.done = true;
+            p.latch.countDown();
+            if (p.detached && code >= 128) {
+                self.failed(p.what, new MqttError("${p.what}: ${Reason.text(code, reason)}", code));
+            }
+        }
+        // Whether the caller is the client's reading thread (a handler).
+        private fn onReader() -> bool { return self.reader != null && Async.threadId() == self.readerId.get(); }
+
+        // ── subscribing ──────────────────────────────────────────────────────────
+        // Subscribes to `filter` at `qos`; its messages go to `handler`, called on the
+        // client's reading thread (null: onMessage, or the inbox). Returns the QoS
+        // the broker granted; MqttError when it refuses.
+        public fn subscribe(filter: string, qos: int = 0, handler: fn(MqttMessage) = null) -> int {
+            let s = new MqttSubscription(filter, qos);
+            s.handler = handler;
+            return self.subscribeWith(s);
+        }
+        // Subscribes with MQTT 5's options (noLocal, retainAsPublished, retainHandling).
+        public fn subscribeWith(s: MqttSubscription) -> int {
+            Packet.checkFilter(s.filter);
+            if (s.qos < 0 || s.qos > 2) { throw new ValueError("QoS is 0, 1 or 2, not ${s.qos}"); }
+            if (s.retainHandling < 0 || s.retainHandling > 2) { throw new ValueError("retainHandling is 0, 1 or 2"); }
+            if (self.options.version == 4 && (s.noLocal || s.retainAsPublished || s.retainHandling != 0)) {
+                throw new ValueError("noLocal, retainAsPublished and retainHandling need MQTT 5 (version 5)");
+            }
+            if (s.noLocal && Str.startsWith(s.filter, "$share/")) { throw new ValueError("a shared subscription cannot be noLocal"); }
+            // Known before the SUBACK: retained messages may come straight after it.
+            self.state.lock();
+            let old = self.findSub(s.filter);
+            if (old >= 0) { self.subs[old] = s; } else { self.subs.push(s); }
+            self.state.unlock();
+            let p: MqttPending = null;
+            try {
+                p = self.request(4, fn(id: int) -> Bytes { return self.subscribePacket(id, s); });
+                self.await(p, "SUBSCRIBE to ${s.filter}");
+            } catch (e: Exception) {
+                self.dropSub(s);
+                throw e;
+            }
+            let code = p.codes != null && p.codes.size() == 1 ? p.codes[0] : 128;
+            if (code >= 128) {
+                self.dropSub(s);
+                throw new MqttError("SUBSCRIBE to ${s.filter}: ${Reason.text(code, p.reason)}", code);
+            }
+            s.granted = code;
+            return code;
+        }
+        // Unsubscribes from `filter`: MqttError when an MQTT 5 broker refuses.
+        public fn unsubscribe(filter: string) {
+            Packet.checkFilter(filter);
+            let p = self.request(5, fn(id: int) -> Bytes {
+                let w = new PacketWriter();
+                w.u16(id);
+                if (self.options.version == 5) { w.varint(0); }
+                w.str(filter);
+                return w.packet(PacketType.UNSUBSCRIBE, 2);
+            });
+            self.state.lock();
+            let i = self.findSub(filter);
+            if (i >= 0) { self.subs.removeAt(i); }
+            self.state.unlock();
+            self.await(p, "UNSUBSCRIBE from ${filter}");
+            let code = p.codes != null && p.codes.size() == 1 ? p.codes[0] : 0;
+            if (code >= 128) { throw new MqttError("UNSUBSCRIBE from ${filter}: ${Reason.text(code, p.reason)}", code); }
+        }
+        private fn findSub(filter: string) -> int {
+            for (i in 0..self.subs.size()) { if (self.subs[i].filter == filter) { return i; } }
+            return -1;
+        }
+        private fn dropSub(s: MqttSubscription) {
+            self.state.lock();
+            for (i in 0..self.subs.size()) { if (self.subs[i] == s) { self.subs.removeAt(i); break; } }
+            self.state.unlock();
+        }
+        private fn subscribePacket(id: int, s: MqttSubscription) -> Bytes {
+            let w = new PacketWriter();
+            w.u16(id);
+            if (self.options.version == 5) { w.varint(0); }
+            w.str(s.filter);
+            let o = s.qos | (s.noLocal ? 4 : 0) | (s.retainAsPublished ? 8 : 0) | (s.retainHandling << 4);
+            w.u8(o);
+            return w.packet(PacketType.SUBSCRIBE, 2);
+        }
+        // Sends a request whose answer `waitFor` names, made by `build` with its id.
+        private fn request(waitFor: int, build: fn(int) -> Bytes) -> MqttPending {
+            if (self.onReader()) {
+                throw new StateError("subscribe and unsubscribe wait for the broker's answer, which this thread reads: call them from another thread, not from a handler");
+            }
+            if (!self.connected.get()) { throw new NetError("not connected to the MQTT broker"); }
+            self.state.lock();
+            let p: MqttPending = null;
+            try {
+                let id = self.takeId();
+                self.seq += 1;
+                p = new MqttPending(id, waitFor, build(id), self.seq);
+                self.pending.put(id, p);
+            } finally { self.state.unlock(); }
+            try { self.send(p.packet); } catch (e: Exception) { self.forget(p); throw e; }
+            return p;
+        }
+
+        // ── receiving ────────────────────────────────────────────────────────────
+        // The next message from the inbox (messages no handler took), waiting up to
+        // `timeoutMs` (-1: as long as it takes). null on a timeout, or once the
+        // client is disconnected and the inbox empty.
+        public fn receive(timeoutMs: long = -1) -> MqttMessage? {
+            if (timeoutMs < 0) { return self.inbox.receiveOr(null); }
+            try {
+                return self.inbox.receive(Context.withTimeout(timeoutMs));
+            } catch (e: TimeoutError) {
+                return null;
+            } catch (e: StateError) {
+                return null;
+            }
+        }
+        // How many messages wait in the inbox.
+        public fn pendingMessages() -> int { return self.inbox.size(); }
+
+        // ── the reading thread ───────────────────────────────────────────────────
+        private fn readLoop() {
+            self.readerId.set(Async.threadId());
+            let delay = self.options.reconnectMinMs;
+            while (!self.stopping.get()) {
+                let why = "";
+                try {
+                    let c = self.current();
+                    if (c == null) { throw new NetError("not connected"); }
+                    let tls = c.isTls();
+                    while (true) {
+                        let first = 0;
+                        let body: Bytes = null;
+                        if (tls) {
+                            // Waits with no lock held; reads the packet holding the write lock.
+                            self.writeLock.lock();
+                            let ready = c.hasBufferedInput();
+                            self.writeLock.unlock();
+                            if (!ready) { MqttClient.waitReadable(c, self.readWaitMs()); }
+                            self.writeLock.lock();
+                            try {
+                                first = c.readExactly(1).get(0);
+                                body = self.readBody(c, PacketType.name(first >> 4));
+                            } finally { self.writeLock.unlock(); }
+                        } else {
+                            first = c.readExactly(1).get(0);
+                            body = self.readBody(c, PacketType.name(first >> 4));
+                        }
+                        self.lastRecv.set(Time.monotonicMs());
+                        self.handle(first >> 4, first & 15, body);
+                    }
+                } catch (e: Exception) {
+                    why = e.message();
+                }
+                if (self.stopping.get()) { break; }
+                self.lost(why);
+                if (!self.options.autoReconnect) { self.failAll("the connection was lost: " + why); break; }
+                // Reconnect, waiting longer each time it fails.
+                delay = self.options.reconnectMinMs;
+                let back = false;
+                while (!self.stopping.get() && !back) {
+                    if (self.stopLatch.waitFor(delay)) { break; }
+                    try {
+                        self.connectOnce();
+                        self.resume();
+                        back = true;
+                    } catch (e: Exception) {
+                        self.connected.set(false);
+                        delay = delay * 2 > self.options.reconnectMaxMs ? self.options.reconnectMaxMs : delay * 2;
+                    }
+                }
+                if (back && self.connectHandler != null) { try { self.connectHandler(self.hadSession.get()); } catch (e: Exception) { self.failed("onConnect", e); } }
+            }
+            self.inbox.close();
+        }
+
+        // After a reconnect: subscriptions again when the broker kept no session,
+        // then every unacknowledged QoS 1 and 2 message, in order.
+        private fn resume() {
+            if (!self.hadSession.get()) {
+                self.state.lock();
+                self.received2.clear();
+                let again = self.subs.copy();
+                self.state.unlock();
+                for (s in again) {
+                    self.state.lock();
+                    let id = self.takeId();
+                    let p = new MqttPending(id, 4, self.subscribePacket(id, s), 0);
+                    p.background = true;
+                    self.pending.put(id, p);
+                    self.state.unlock();
+                    self.send(p.packet);
+                }
+            }
+            self.state.lock();
+            let todo = new Array<MqttPending>();
+            for (k in self.pending.keys()) {
+                let p = self.pending.get(k);
+                if (!p.background && (p.waitFor <= 3)) { todo.push(p); }
+            }
+            self.state.unlock();
+            todo.sortBy(fn(a: MqttPending, b: MqttPending) -> int { return a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0; });
+            for (p in todo) {
+                let b = p.packet;
+                if ((b.get(0) >> 4) == PacketType.PUBLISH) { b.set(0, b.get(0) | 8); }    // DUP
+                self.send(b);
+            }
+        }
+
+        // The connection dropped: subscribe and unsubscribe requests fail (made again,
+        // or not, by the caller), messages wait for the reconnect.
+        private fn lost(why: string) {
+            self.connected.set(false);
+            self.connLock.lock();
+            let c = self.conn;
+            self.conn = null;
+            self.connLock.unlock();
+            // (a write under way ends before the connection is closed)
+            self.writeLock.lock();
+            self.writeLock.unlock();
+            if (c != null) { c.close(); }
+            self.state.lock();
+            let drop = new Array<int>();
+            for (k in self.pending.keys()) {
+                let p = self.pending.get(k);
+                if (p.waitFor >= 4) { drop.push(k); }
+            }
+            for (k in drop) {
+                let p = self.pending.get(k);
+                self.pending.remove(k);
+                p.error = "the connection was lost: " + why;
+                self.finish(p, 0, "");
+            }
+            self.state.unlock();
+            if (self.lostHandler != null) { try { self.lostHandler(why); } catch (e: Exception) { self.failed("onConnectionLost", e); } }
+        }
+        private fn failAll(why: string) {
+            self.state.lock();
+            for (k in self.pending.keys()) {
+                let p = self.pending.get(k);
+                p.error = why;
+                self.finish(p, 0, "");
+            }
+            self.pending.clear();
+            self.state.unlock();
+        }
+
+        // One packet from the broker.
+        private fn handle(type: int, flags: int, body: Bytes) {
+            let v5 = self.options.version == 5;
+            let what = PacketType.name(type);
+            if (type == PacketType.PUBLISH) { self.onPublish(flags, body); return; }
+            if (flags != (type == PacketType.PUBREL ? 2 : 0)) { throw new MqttProtocolError("${what}: bad flags ${flags}"); }
+            let r = new PacketReader(body, what);
+            switch (type) {
+                case 4, 5, 7: {                                     // PUBACK, PUBREC, PUBCOMP
+                    let id = r.u16();
+                    let code = 0;
+                    let props: MqttProperties = null;
+                    if (v5 && r.left() > 0) { code = r.u8(); }
+                    if (v5 && r.left() > 0) { props = Packet.readProperties(r, Packet.ACK_PROPS); }
+                    r.done();
+                    let reason = props != null ? props.reasonString : "";
+                    self.onAck(type, id, code, reason);
+                }
+                case 6: {                                           // PUBREL
+                    let id = r.u16();
+                    if (v5 && r.left() > 0) { r.u8(); }
+                    if (v5 && r.left() > 0) { Packet.readProperties(r, Packet.ACK_PROPS); }
+                    r.done();
+                    self.state.lock();
+                    let had = self.received2.remove(id);
+                    self.state.unlock();
+                    let w = new PacketWriter();
+                    w.u16(id);
+                    if (v5 && !had) { w.u8(146); }                    // Packet Identifier not found
+                    self.send(w.packet(PacketType.PUBCOMP, 0));
+                }
+                case 9, 11: {                                       // SUBACK, UNSUBACK
+                    let id = r.u16();
+                    let reason = "";
+                    if (v5) { reason = Packet.readProperties(r, Packet.ACK_PROPS).reasonString; }
+                    let codes = new Array<int>();
+                    while (r.left() > 0) { codes.push(r.u8()); }
+                    if (type == 9 && codes.isEmpty()) { throw new MqttProtocolError("SUBACK: no reason codes"); }
+                    if (!v5 && type == 11 && !codes.isEmpty()) { throw new MqttProtocolError("UNSUBACK: bytes past its end"); }
+                    self.state.lock();
+                    let p = self.pending.getOr(id, null);
+                    if (p != null && p.waitFor == (type == 9 ? 4 : 5)) {
+                        self.pending.remove(id);
+                        p.codes = codes;
+                        self.finish(p, 0, reason);
+                    }
+                    self.state.unlock();
+                }
+                case 13: { r.done(); self.pingSince.set(0); }       // PINGRESP
+                case 14: {                                          // DISCONNECT
+                    if (!v5) { throw new MqttProtocolError("DISCONNECT from an MQTT 3.1.1 broker"); }
+                    let code = r.left() > 0 ? r.u8() : 0;
+                    let reason = r.left() > 0 ? Packet.readProperties(r, Packet.DISCONNECT_PROPS).reasonString : "";
+                    r.done();
+                    throw new MqttError("the broker disconnected: ${Reason.text(code, reason)}", code);
+                }
+                default: throw new MqttProtocolError("a ${what} packet from the broker")
+            }
+        }
+
+        private fn onAck(type: int, id: int, code: int, reason: string) {
+            let want = type == PacketType.PUBACK ? 1 : type == PacketType.PUBREC ? 2 : 3;
+            self.state.lock();
+            let p = self.pending.getOr(id, null);
+            let match = p != null && p.waitFor == want;
+            let rel: Bytes = null;
+            if (match) {
+                if (type == PacketType.PUBREC && code < 128) {
+                    // On to the second half: PUBREL, then PUBCOMP. (Sent again after a reconnect.)
+                    let w = new PacketWriter();
+                    w.u16(id);
+                    rel = w.packet(PacketType.PUBREL, 2);
+                    p.packet = rel;
+                    p.waitFor = 3;
+                } else {
+                    self.pending.remove(id);
+                    self.finish(p, code, reason);
+                }
+            } else if (type == PacketType.PUBREC) {
+                let w = new PacketWriter();
+                w.u16(id);
+                if (self.options.version == 5) { w.u8(146); }
+                rel = w.packet(PacketType.PUBREL, 2);
+            }
+            self.state.unlock();
+            if (rel != null) { self.send(rel); }
+        }
+
+        private fn onPublish(flags: int, body: Bytes) {
+            let qos = (flags >> 1) & 3;
+            if (qos == 3) { throw new MqttProtocolError("PUBLISH: QoS 3"); }
+            let dup = (flags & 8) != 0;
+            if (qos == 0 && dup) { throw new MqttProtocolError("PUBLISH: DUP set on a QoS 0 message"); }
+            let r = new PacketReader(body, "PUBLISH");
+            let topic = r.str();
+            if (topic == "" || Str.contains(topic, "+") || Str.contains(topic, "#")) {
+                throw new MqttProtocolError("PUBLISH: the topic name '${topic}' is empty or holds a wildcard");
+            }
+            let id = 0;
+            if (qos > 0) {
+                id = r.u16();
+                if (id == 0) { throw new MqttProtocolError("PUBLISH: packet identifier 0"); }
+            }
+            let props: MqttProperties = null;
+            if (self.options.version == 5) {
+                props = Packet.readProperties(r, Packet.PUBLISH_PROPS);
+                if (props.topicAlias >= 0) { throw new MqttProtocolError("PUBLISH: a topic alias, which this client did not allow"); }
+            }
+            let m = new MqttMessage(topic, r.rest(), qos, (flags & 1) != 0);
+            m.dup = dup;
+            m.properties = props;
+            if (qos == 2) {
+                self.state.lock();
+                let fresh = self.received2.add(id);
+                self.state.unlock();
+                if (fresh) { self.deliver(m); }
+                let w = new PacketWriter();
+                w.u16(id);
+                self.send(w.packet(PacketType.PUBREC, 0));
+                return;
+            }
+            self.deliver(m);
+            if (qos == 1) {
+                let w = new PacketWriter();
+                w.u16(id);
+                self.send(w.packet(PacketType.PUBACK, 0));
+            }
+        }
+
+        // To each matching subscription's handler; else onMessage; else the inbox.
+        private fn deliver(m: MqttMessage) {
+            self.delivering.set(true);
+            try {
+                self.state.lock();
+                let hs = new Array<fn(MqttMessage)>();
+                for (s in self.subs) {
+                    if (s.handler != null && Packet.matches(s.filter, m.topic)) { hs.push(s.handler); }
+                }
+                self.state.unlock();
+                if (!hs.isEmpty()) {
+                    for (h in hs) { try { h(m); } catch (e: Exception) { self.failed("a handler for ${m.topic}", e); } }
+                } else if (self.messageHandler != null) {
+                    try { self.messageHandler(m); } catch (e: Exception) { self.failed("onMessage for ${m.topic}", e); }
+                } else {
+                    self.inbox.send(m);
+                }
+            } finally { self.delivering.set(false); }
+        }
+
+        // ── keep-alive ───────────────────────────────────────────────────────────
+        private fn pingLoop() {
+            let ka = self.keepAliveMs.get();
+            let tick = ka / 4 < 1000 ? ka / 4 : 1000;
+            if (tick < 50) { tick = 50; }
+            while (!self.stopLatch.waitFor(tick as int)) {
+                if (!self.connected.get()) { continue; }
+                let now = Time.monotonicMs();
+                let since = self.pingSince.get();
+                if (since > 0 && now - since > (self.options.timeoutMs as long) && !self.delivering.get() && now - self.lastRecv.get() > (self.options.timeoutMs as long)) {
+                    // The broker stopped answering: drop the connection (the reading thread reconnects).
+                    self.connLock.lock();
+                    if (self.conn != null) { MqttClient.wake(self.conn); }   // (under the lock: not closed meanwhile)
+                    self.connLock.unlock();
+                    continue;
+                }
+                if (since == 0 && now - self.lastSent.get() >= self.keepAliveMs.get() - tick) {
+                    self.pingSince.set(now);
+                    try { self.send(new PacketWriter().packet(PacketType.PINGREQ, 0)); } catch (e: Exception) {
+                        // (the connection is down: the reading thread notices and reconnects)
+                    }
+                }
+            }
+        }
+
+        // ── disconnecting ────────────────────────────────────────────────────────
+        // Says goodbye (so the broker does not send the will), stops the client's
+        // threads and closes the connection. Waiting publish, subscribe and
+        // unsubscribe calls fail with NetError; receive() returns what is left, then null.
+        public fn disconnect() {
+            if (self.stopping.get()) { return; }
+            self.stopping.set(true);
+            if (self.connected.get()) {
+                let w = new PacketWriter();
+                if (self.options.version == 5) { w.u8(0); }
+                try { self.send(w.packet(PacketType.DISCONNECT, 0)); } catch (e: Exception) {
+                    // (already gone: nothing to say goodbye to)
+                }
+            }
+            self.connected.set(false);
+            self.stopLatch.countDown();
+            // The reading thread may be inside a read on the connection: it is woken
+            // (closing it from here could free a TLS session under that read), and the
+            // connection is closed once that thread and any write are done with it.
+            self.connLock.lock();
+            let c = self.conn;
+            self.conn = null;
+            if (c != null) { MqttClient.wake(c); }
+            self.connLock.unlock();
+            let inReader = self.reader != null && Async.threadId() == self.readerId.get();
+            self.failAll("the client disconnected");
+            if (self.reader != null && !inReader) { self.reader.join(); }
+            self.writeLock.lock();
+            self.writeLock.unlock();
+            if (c != null) { c.close(); }
+            if (self.pinger != null) { self.pinger.join(); }
+            self.inbox.close();
+        }
+        // The same as disconnect().
+        public fn close() { self.disconnect(); }
+        // Ends the reads and writes on `c` now, from any thread, without freeing it:
+        // a thread blocked reading it gets an error. Only the reading thread closes it.
+        private static fn wake(c: TcpStream) {
+            let fd = c.fileno();
+            %{ shutdown(fd, SHUT_RDWR); %};
+        }
+        // The connection now (null while there is none).
+        private fn current() -> TcpStream {
+            self.connLock.lock();
+            let c = self.conn;
+            self.connLock.unlock();
+            return c;
+        }
+        // How long a read may wait: twice the keep-alive and the answer timeout (a
+        // live broker answers PINGREQ well within it); 0, forever, without keep-alive.
+        private fn readWaitMs() -> int {
+            let ka = self.keepAliveMs.get();
+            return ka > 0 ? (ka * 2 + (self.options.timeoutMs as long)) as int : 0;
+        }
+        // Waits, holding no lock, until `c` has bytes to read, or it is woken (see
+        // wake): TimeoutError after `ms` (0: no limit).
+        private static fn waitReadable(c: TcpStream, ms: int) {
+            let fd = c.fileno();
+            let r = %{ ({ struct pollfd grav_p; grav_p.fd = fd; grav_p.events = POLLIN; grav_p.revents = 0;
+                          int grav_r; grav_blocking_enter();
+                          do { grav_r = poll(&grav_p, 1, ms > 0 ? ms : -1); } while (grav_r < 0 && errno == EINTR);
+                          grav_blocking_leave(); grav_r; }) %} as int;
+            if (r == 0) { throw new TimeoutError("nothing from the MQTT broker in ${ms} ms"); }
+        }
+    }
+
+    // Reason codes as text.
+    class Reason {
+        static fn connack(code: int, version: int, reason: string) -> string {
+            let t = "";
+            if (version == 4) {
+                switch (code) {
+                    case 1: t = "unacceptable protocol version"
+                    case 2: t = "client identifier rejected"
+                    case 3: t = "server unavailable"
+                    case 4: t = "bad user name or password"
+                    case 5: t = "not authorized"
+                    default: t = "refused (code ${code})"
+                }
+            } else {
+                t = Reason.name(code);
+            }
+            return "the broker refused the connection: " + t + (reason != "" ? " (" + reason + ")" : "");
+        }
+        static fn text(code: int, reason: string) -> string {
+            return Reason.name(code) + (reason != "" ? " (" + reason + ")" : "");
+        }
+        static fn name(code: int) -> string {
+            switch (code) {
+                case 0: return "success"
+                case 1: return "granted QoS 1"
+                case 2: return "granted QoS 2"
+                case 4: return "disconnect with will message"
+                case 16: return "no matching subscribers"
+                case 17: return "no subscription existed"
+                case 128: return "unspecified error"
+                case 129: return "malformed packet"
+                case 130: return "protocol error"
+                case 131: return "implementation specific error"
+                case 132: return "unsupported protocol version"
+                case 133: return "client identifier not valid"
+                case 134: return "bad user name or password"
+                case 135: return "not authorized"
+                case 136: return "server unavailable"
+                case 137: return "server busy"
+                case 138: return "banned"
+                case 139: return "server shutting down"
+                case 140: return "bad authentication method"
+                case 141: return "keep alive timeout"
+                case 142: return "session taken over"
+                case 143: return "topic filter invalid"
+                case 144: return "topic name invalid"
+                case 145: return "packet identifier in use"
+                case 146: return "packet identifier not found"
+                case 147: return "receive maximum exceeded"
+                case 148: return "topic alias invalid"
+                case 149: return "packet too large"
+                case 150: return "message rate too high"
+                case 151: return "quota exceeded"
+                case 152: return "administrative action"
+                case 153: return "payload format invalid"
+                case 154: return "retain not supported"
+                case 155: return "QoS not supported"
+                case 156: return "use another server"
+                case 157: return "server moved"
+                case 158: return "shared subscriptions not supported"
+                case 159: return "connection rate exceeded"
+                case 160: return "maximum connect time"
+                case 161: return "subscription identifiers not supported"
+                case 162: return "wildcard subscriptions not supported"
+                default: return "reason code ${code}"
+            }
+        }
+    }
+}

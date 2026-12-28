@@ -1,0 +1,463 @@
+// packet.grav — MQTT's wire format, versions 3.1.1 (protocol level 4) and 5.0:
+// building every packet a client sends, and taking apart every packet a
+// broker sends, with no connection of its own (give it the bytes).
+//
+// A packet is a fixed header (its type in the high four bits of the first
+// byte, flags in the low four, then the length of the rest as a variable
+// byte integer of 1 to 4 bytes) followed by that many bytes. Strings are a
+// two-byte length and UTF-8; MQTT 5 adds properties, a variable byte integer
+// length and then identifier/value pairs, after each packet's variable header.
+//
+// Everything read from a broker is checked: a length past the limit, a
+// string that is not UTF-8 or holds U+0000, a topic with a wildcard, a
+// property this packet may not carry or carries twice, or bytes left over
+// is a MqttProtocolError, and the client drops the connection.
+import "std"
+
+namespace mqtt {
+
+    // Packet types (the high four bits of the first byte).
+    class PacketType {
+        static CONNECT: int = 1
+        static CONNACK: int = 2
+        static PUBLISH: int = 3
+        static PUBACK: int = 4
+        static PUBREC: int = 5
+        static PUBREL: int = 6
+        static PUBCOMP: int = 7
+        static SUBSCRIBE: int = 8
+        static SUBACK: int = 9
+        static UNSUBSCRIBE: int = 10
+        static UNSUBACK: int = 11
+        static PINGREQ: int = 12
+        static PINGRESP: int = 13
+        static DISCONNECT: int = 14
+        static AUTH: int = 15
+
+        static fn name(t: int) -> string {
+            switch (t) {
+                case 1: return "CONNECT"
+                case 2: return "CONNACK"
+                case 3: return "PUBLISH"
+                case 4: return "PUBACK"
+                case 5: return "PUBREC"
+                case 6: return "PUBREL"
+                case 7: return "PUBCOMP"
+                case 8: return "SUBSCRIBE"
+                case 9: return "SUBACK"
+                case 10: return "UNSUBSCRIBE"
+                case 11: return "UNSUBACK"
+                case 12: return "PINGREQ"
+                case 13: return "PINGRESP"
+                case 14: return "DISCONNECT"
+                case 15: return "AUTH"
+                default: return "type ${t}"
+            }
+        }
+    }
+
+    // A broker broke the protocol: the connection cannot go on.
+    class MqttProtocolError extends Exception {
+        constructor(message: string) { super(message); }
+        public fn kind() -> string { return "MqttProtocolError"; }
+    }
+
+    // A user property (MQTT 5): a name and a value, both text. A packet may carry
+    // the same name more than once, in order, so they are kept as a list.
+    class MqttUserProperty {
+        public name: string
+        public value: string
+        constructor(name: string, value: string) { self.name = name; self.value = value; }
+        public fn toString() -> string { return "${self.name}=${self.value}"; }
+    }
+
+    // The properties of an MQTT 5 packet that this client reads or sends. Every
+    // field is "not present" at first (-1, "" or null).
+    class MqttProperties {
+        public payloadFormat: int = -1          // 0x01: 0 bytes, 1 UTF-8 text
+        public messageExpiry: long = -1         // 0x02: seconds
+        public contentType: string = ""         // 0x03
+        public responseTopic: string = ""       // 0x08
+        public correlationData: Bytes = null    // 0x09
+        public subscriptionIds: Array<long> = null   // 0x0B (a PUBLISH may carry several)
+        public sessionExpiry: long = -1         // 0x11: seconds
+        public assignedClientId: string = ""    // 0x12
+        public serverKeepAlive: int = -1        // 0x13: seconds
+        public authMethod: string = ""          // 0x15
+        public authData: Bytes = null           // 0x16
+        public requestProblemInfo: int = -1     // 0x17
+        public willDelay: long = -1             // 0x18: seconds
+        public requestResponseInfo: int = -1    // 0x19
+        public responseInfo: string = ""        // 0x1A
+        public serverReference: string = ""     // 0x1C
+        public reasonString: string = ""        // 0x1F
+        public receiveMaximum: int = -1         // 0x21
+        public topicAliasMaximum: int = -1      // 0x22
+        public topicAlias: int = -1             // 0x23
+        public maximumQos: int = -1             // 0x24
+        public retainAvailable: int = -1        // 0x25
+        public userProperties: Array<MqttUserProperty> = null   // 0x26
+        public maximumPacketSize: long = -1     // 0x27
+        public wildcardAvailable: int = -1      // 0x28
+        public subscriptionIdAvailable: int = -1    // 0x29
+        public sharedAvailable: int = -1        // 0x2A
+
+        // Adds a user property.
+        public fn addUser(name: string, value: string) -> MqttProperties {
+            if (self.userProperties == null) { self.userProperties = new Array<MqttUserProperty>(); }
+            self.userProperties.push(new MqttUserProperty(name, value));
+            return self;
+        }
+        // The first user property called `name`, or null.
+        public fn user(name: string) -> string? {
+            if (self.userProperties == null) { return null; }
+            for (p in self.userProperties) { if (p.name == name) { return p.value; } }
+            return null;
+        }
+    }
+
+    // Builds a packet's bytes.
+    class PacketWriter {
+        public buf: Bytes
+        constructor() { self.buf = new Bytes(); }
+
+        public fn u8(v: int) -> PacketWriter { self.buf.appendByte(v & 255); return self; }
+        public fn u16(v: int) -> PacketWriter { self.buf.appendUint(v as long, 2); return self; }
+        public fn u32(v: long) -> PacketWriter { self.buf.appendUint(v, 4); return self; }
+        public fn varint(v: long) -> PacketWriter { Packet.appendVarint(self.buf, v); return self; }
+        // A UTF-8 string: two bytes of length, then the bytes.
+        public fn str(s: string) -> PacketWriter {
+            if (s.length > 65535) { throw new ValueError("an MQTT string holds at most 65535 bytes (this one has ${s.length})"); }
+            self.u16(s.length);
+            self.buf.appendString(s);
+            return self;
+        }
+        // Binary data: two bytes of length, then the bytes.
+        public fn bin(b: Bytes) -> PacketWriter {
+            if (b.size() > 65535) { throw new ValueError("MQTT binary data holds at most 65535 bytes (this has ${b.size()})"); }
+            self.u16(b.size());
+            self.buf.append(b);
+            return self;
+        }
+        public fn raw(b: Bytes) -> PacketWriter { self.buf.append(b); return self; }
+
+        // The finished packet: the fixed header (type, flags, remaining length) and this body.
+        public fn packet(type: int, flags: int) -> Bytes {
+            let out = new Bytes();
+            out.reserve(self.buf.size() + 5);
+            out.appendByte((type << 4) | (flags & 15));
+            Packet.appendVarint(out, self.buf.size() as long);
+            out.append(self.buf);
+            return out;
+        }
+    }
+
+    // Reads a packet's body, checking each step against what is left.
+    class PacketReader {
+        private b: Bytes
+        private at: int
+        private end: int
+        // The packet type, for messages.
+        public what: string
+
+        constructor(b: Bytes, what: string) { self.b = b; self.at = 0; self.end = b.size(); self.what = what; }
+
+        public fn left() -> int { return self.end - self.at; }
+        public fn position() -> int { return self.at; }
+        private fn need(n: int) {
+            if (n < 0 || self.end - self.at < n) {
+                throw new MqttProtocolError("${self.what}: the packet ends early (${n} more bytes needed, ${self.end - self.at} left)");
+            }
+        }
+        public fn u8() -> int { self.need(1); let v = self.b.get(self.at); self.at += 1; return v; }
+        public fn u16() -> int { self.need(2); let v = self.b.readUint(self.at, 2) as int; self.at += 2; return v; }
+        public fn u32() -> long { self.need(4); let v = self.b.readUint(self.at, 4); self.at += 4; return v; }
+        // A variable byte integer: at most four bytes, and in its shortest form.
+        public fn varint() -> long {
+            let v: long = 0;
+            let shift = 0;
+            for (i in 0..4) {
+                let c = self.u8();
+                v = v | (((c & 127) as long) << shift);
+                if ((c & 128) == 0) {
+                    if (i > 0 && c == 0) { throw new MqttProtocolError("${self.what}: a variable byte integer not in its shortest form"); }
+                    return v;
+                }
+                shift += 7;
+            }
+            throw new MqttProtocolError("${self.what}: a variable byte integer longer than four bytes");
+        }
+        // `n` bytes as they are.
+        public fn bytes(n: int) -> Bytes {
+            self.need(n);
+            let v = self.b.slice(self.at, self.at + n);
+            self.at += n;
+            return v;
+        }
+        // The rest of the packet.
+        public fn rest() -> Bytes { return self.bytes(self.end - self.at); }
+        // A UTF-8 string, checked: well formed, and no U+0000 (MQTT forbids both).
+        public fn str() -> string {
+            let n = self.u16();
+            self.need(n);
+            if (!Packet.isUtf8(self.b, self.at, self.at + n)) {
+                throw new MqttProtocolError("${self.what}: a string that is not well-formed UTF-8, or holds U+0000");
+            }
+            let v = self.b.slice(self.at, self.at + n).toString();
+            self.at += n;
+            return v;
+        }
+        // Binary data with its two-byte length.
+        public fn bin() -> Bytes { return self.bytes(self.u16()); }
+        // Fails unless the whole packet was read.
+        public fn done() {
+            if (self.at != self.end) { throw new MqttProtocolError("${self.what}: ${self.end - self.at} bytes past its end"); }
+        }
+        // Narrows the reader to the next `n` bytes (a property list), returning
+        // where the packet really ends, for `widen`.
+        public fn narrow(n: int) -> int {
+            self.need(n);
+            let e = self.end;
+            self.end = self.at + n;
+            return e;
+        }
+        public fn widen(e: int) { self.end = e; }
+    }
+
+    class Packet {
+        // The largest remaining length a fixed header can say (four 7-bit bytes).
+        static MAX_REMAINING: long = 268435455
+
+        static fn appendVarint(out: Bytes, value: long) {
+            if (value < 0 || value > Packet.MAX_REMAINING) { throw new ValueError("an MQTT variable byte integer is 0 to 268435455 (${value})"); }
+            let v = value;
+            while (true) {
+                let c = (v & 127) as int;
+                v = v >> 7;
+                if (v > 0) { out.appendByte(c | 128); } else { out.appendByte(c); return; }
+            }
+        }
+        static fn varintSize(value: long) -> int {
+            if (value < 128) { return 1; }
+            if (value < 16384) { return 2; }
+            if (value < 2097152) { return 3; }
+            return 4;
+        }
+
+        // Whether bytes [from, to) are well-formed UTF-8 with no U+0000: no overlong
+        // forms, surrogates or code points past U+10FFFF.
+        static fn isUtf8(b: Bytes, from: int, to: int) -> bool {
+            let i = from;
+            while (i < to) {
+                let c = b.get(i);
+                if (c < 128) {
+                    if (c == 0) { return false; }
+                    i += 1;
+                    continue;
+                }
+                let n = 0;
+                let min = 0;
+                let cp = 0;
+                if (c >= 194 && c <= 223) { n = 1; cp = c & 31; min = 128; }
+                else if (c >= 224 && c <= 239) { n = 2; cp = c & 15; min = 2048; }
+                else if (c >= 240 && c <= 244) { n = 3; cp = c & 7; min = 65536; }
+                else { return false; }
+                if (i + n >= to) { return false; }           // (the sequence runs past the end)
+                for (k in 1..n + 1) {
+                    let d = b.get(i + k);
+                    if ((d & 192) != 128) { return false; }
+                    cp = (cp << 6) | (d & 63);
+                }
+                if (cp < min || cp > 1114111 || (cp >= 55296 && cp <= 57343)) { return false; }
+                i += n + 1;
+            }
+            return true;
+        }
+
+        // Whether `s` is a valid topic name to publish to: 1 to 65535 bytes, no
+        // wildcard (+, #) and no U+0000.
+        static fn checkTopic(s: string) {
+            if (s == "") { throw new ValueError("an MQTT topic name may not be empty"); }
+            if (s.length > 65535) { throw new ValueError("an MQTT topic name holds at most 65535 bytes"); }
+            for (i in 0..s.length) {
+                let c = s[i] as int;
+                if (c == 43 || c == 35) { throw new ValueError("a topic name may not hold a wildcard (+ or #): '${s}'"); }
+                if (c == 0) { throw new ValueError("a topic name may not hold U+0000"); }
+            }
+        }
+        // Whether `f` is a valid topic filter: '#' only as the whole last level,
+        // '+' only as a whole level, and a shared one ($share/group/filter) with a
+        // group name and a filter.
+        static fn checkFilter(f: string) {
+            if (f == "") { throw new ValueError("an MQTT topic filter may not be empty"); }
+            if (f.length > 65535) { throw new ValueError("an MQTT topic filter holds at most 65535 bytes"); }
+            let levels = Str.split(f, "/");
+            for (i in 0..levels.size()) {
+                let l = levels[i];
+                if (Str.contains(l, "#") && (l != "#" || i != levels.size() - 1)) {
+                    throw new ValueError("'#' must be the whole last level of a topic filter: '${f}'");
+                }
+                if (Str.contains(l, "+") && l != "+") { throw new ValueError("'+' must be a whole level of a topic filter: '${f}'"); }
+            }
+            if (levels[0] == "$share") {
+                if (levels.size() < 3 || levels[1] == "" || Str.contains(levels[1], "+") || Str.contains(levels[1], "#")) {
+                    throw new ValueError("a shared subscription is $share/<group>/<filter>: '${f}'");
+                }
+            }
+        }
+        // Whether topic name `topic` matches filter `filter`. A filter starting with
+        // a wildcard does not match a topic starting with '$' ($SYS/...). A shared
+        // filter ($share/group/f) matches as f does.
+        static fn matches(filter: string, topic: string) -> bool {
+            let f = filter;
+            if (Str.startsWith(f, "$share/")) {
+                let s = Str.indexOf(f[7..], "/");
+                if (s < 0) { return false; }
+                f = f[7 + s + 1..];
+            }
+            if (topic.length > 0 && topic[0] == ('$' as byte) && f.length > 0 && (f[0] == ('+' as byte) || f[0] == ('#' as byte))) {
+                return false;
+            }
+            // Level by level, with no array of levels made.
+            let fi = 0;
+            let ti = 0;
+            let fn_ = f.length;
+            let tn = topic.length;
+            while (true) {
+                let fe = fi;
+                while (fe < fn_ && f[fe] != ('/' as byte)) { fe += 1; }
+                let flevel = fe - fi;
+                if (flevel == 1 && f[fi] == ('#' as byte)) { return true; }      // the rest, this level included
+                if (ti > tn) { return false; }                                   // the topic ran out of levels
+                let te = ti;
+                while (te < tn && topic[te] != ('/' as byte)) { te += 1; }
+                if (!(flevel == 1 && f[fi] == ('+' as byte))) {
+                    if (te - ti != flevel) { return false; }
+                    for (k in 0..flevel) { if (f[fi + k] != topic[ti + k]) { return false; } }
+                }
+                let fmore = fe < fn_;
+                let tmore = te < tn;
+                if (!fmore && !tmore) { return true; }
+                if (!fmore) { return false; }
+                if (!tmore) {
+                    // "a/#" matches "a": the filter's next level must be '#' and its last.
+                    return fe + 2 == fn_ && f[fe + 1] == ('#' as byte);
+                }
+                fi = fe + 1;
+                ti = te + 1;
+            }
+            return false;
+        }
+
+        // ── properties ───────────────────────────────────────────────────────────
+        // Appends `p` (MQTT 5) as a property list: its length, then the pairs.
+        static fn writeProperties(w: PacketWriter, p: MqttProperties) {
+            if (p == null) { w.varint(0); return; }
+            let x = new PacketWriter();
+            if (p.payloadFormat >= 0) { x.u8(1).u8(p.payloadFormat); }
+            if (p.messageExpiry >= 0) { x.u8(2).u32(p.messageExpiry); }
+            if (p.contentType != "") { x.u8(3).str(p.contentType); }
+            if (p.responseTopic != "") { Packet.checkTopic(p.responseTopic); x.u8(8).str(p.responseTopic); }
+            if (p.correlationData != null) { x.u8(9).bin(p.correlationData); }
+            if (p.subscriptionIds != null) { for (id in p.subscriptionIds) { x.u8(11).varint(id); } }
+            if (p.sessionExpiry >= 0) { x.u8(17).u32(p.sessionExpiry); }
+            if (p.authMethod != "") { x.u8(21).str(p.authMethod); }
+            if (p.authData != null) { x.u8(22).bin(p.authData); }
+            if (p.requestProblemInfo >= 0) { x.u8(23).u8(p.requestProblemInfo); }
+            if (p.willDelay >= 0) { x.u8(24).u32(p.willDelay); }
+            if (p.requestResponseInfo >= 0) { x.u8(25).u8(p.requestResponseInfo); }
+            if (p.reasonString != "") { x.u8(31).str(p.reasonString); }
+            if (p.receiveMaximum >= 0) { x.u8(33).u16(p.receiveMaximum); }
+            if (p.topicAliasMaximum >= 0) { x.u8(34).u16(p.topicAliasMaximum); }
+            if (p.topicAlias >= 0) { x.u8(35).u16(p.topicAlias); }
+            if (p.userProperties != null) { for (u in p.userProperties) { x.u8(38).str(u.name).str(u.value); } }
+            if (p.maximumPacketSize >= 0) { x.u8(39).u32(p.maximumPacketSize); }
+            w.varint(x.buf.size() as long);
+            w.raw(x.buf);
+        }
+
+        // Reads a property list. `allowed` names the identifiers this packet may
+        // carry (as a string of their codes, see Packet.allowedFor); any other, or one
+        // repeated that may not be, is a protocol error.
+        static fn readProperties(r: PacketReader, allowed: string) -> MqttProperties {
+            let p = new MqttProperties();
+            let n = r.varint();
+            if (n == 0) { return p; }
+            if (n > (r.left() as long)) { throw new MqttProtocolError("${r.what}: a property list longer than the packet"); }
+            let e = r.narrow(n as int);
+            let seen = new Bytes();
+            seen.reserve(64);
+            for (i in 0..64) { seen.appendByte(0); }
+            while (r.left() > 0) {
+                let id = r.varint();
+                if (id > 63 || !Str.contains(allowed, "," + "${id}" + ",")) {
+                    throw new MqttProtocolError("${r.what}: property ${Format.hex(id as int)} is not allowed here");
+                }
+                let k = id as int;
+                if (k != 38 && k != 11) {
+                    if (seen.get(k) != 0) { throw new MqttProtocolError("${r.what}: property ${Format.hex(id as int)} given twice"); }
+                    seen.set(k, 1);
+                }
+                switch (k) {
+                    case 1: p.payloadFormat = Packet.flag(r, r.u8())
+                    case 2: p.messageExpiry = r.u32()
+                    case 3: p.contentType = r.str()
+                    case 8: p.responseTopic = r.str()
+                    case 9: p.correlationData = r.bin()
+                    case 11: {
+                        let v = r.varint();
+                        if (v == 0) { throw new MqttProtocolError("${r.what}: a subscription identifier of 0"); }
+                        if (p.subscriptionIds == null) { p.subscriptionIds = new Array<long>(); }
+                        p.subscriptionIds.push(v);
+                    }
+                    case 17: p.sessionExpiry = r.u32()
+                    case 18: p.assignedClientId = r.str()
+                    case 19: p.serverKeepAlive = r.u16()
+                    case 21: p.authMethod = r.str()
+                    case 22: p.authData = r.bin()
+                    case 23: p.requestProblemInfo = Packet.flag(r, r.u8())
+                    case 24: p.willDelay = r.u32()
+                    case 25: p.requestResponseInfo = Packet.flag(r, r.u8())
+                    case 26: p.responseInfo = r.str()
+                    case 28: p.serverReference = r.str()
+                    case 31: p.reasonString = r.str()
+                    case 33: {
+                        p.receiveMaximum = r.u16();
+                        if (p.receiveMaximum == 0) { throw new MqttProtocolError("${r.what}: a Receive Maximum of 0"); }
+                    }
+                    case 34: p.topicAliasMaximum = r.u16()
+                    case 35: p.topicAlias = r.u16()
+                    case 36: p.maximumQos = Packet.flag(r, r.u8())
+                    case 37: p.retainAvailable = Packet.flag(r, r.u8())
+                    case 38: {
+                        let name = r.str();
+                        let value = r.str();
+                        p.addUser(name, value);
+                    }
+                    case 39: {
+                        p.maximumPacketSize = r.u32();
+                        if (p.maximumPacketSize == 0) { throw new MqttProtocolError("${r.what}: a Maximum Packet Size of 0"); }
+                    }
+                    case 40: p.wildcardAvailable = Packet.flag(r, r.u8())
+                    case 41: p.subscriptionIdAvailable = Packet.flag(r, r.u8())
+                    case 42: p.sharedAvailable = Packet.flag(r, r.u8())
+                    default: throw new MqttProtocolError("${r.what}: unknown property ${Format.hex(id as int)}")
+                }
+            }
+            r.widen(e);
+            return p;
+        }
+        private static fn flag(r: PacketReader, v: int) -> int {
+            if (v > 1) { throw new MqttProtocolError("${r.what}: a property that is 0 or 1 was ${v}"); }
+            return v;
+        }
+
+        // The property identifiers each packet a broker sends may carry (MQTT 5,
+        // section 2.2.2.2), as ",id,id,": checked by readProperties.
+        static CONNACK_PROPS: string = ",17,33,36,37,39,18,34,31,38,40,41,42,19,26,28,21,22,"
+        static PUBLISH_PROPS: string = ",1,2,35,8,9,38,11,3,"
+        static ACK_PROPS: string = ",31,38,"
+        static DISCONNECT_PROPS: string = ",17,31,38,28,"
+        static AUTH_PROPS: string = ",21,22,31,38,"
+    }
+}

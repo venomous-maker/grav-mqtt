@@ -1,0 +1,38 @@
+// A sensor and a monitor on one broker: the sensor publishes readings (QoS 1) and
+// keeps its status retained, with a will that marks it offline if it vanishes;
+// the monitor follows every sensor through a wildcard subscription.
+//
+//   mosquitto -p 1883 &
+//   grav run examples/sensors.grav            (or: grav run examples/sensors.grav -- mqtt://host:port)
+import "std"
+import "../src/mqtt.grav"
+use mqtt.*
+
+fn main() {
+    let url = argc() > 1 ? argv(1) : "mqtt://127.0.0.1:1883";
+
+    let monitor = MqttClient.open(url);
+    monitor.subscribe("sensors/+/status", 1, fn(m: MqttMessage) {
+        print("status  ${m.topic}: ${m.text()}${m.retain ? " (retained)" : ""}");
+    });
+    monitor.subscribe("sensors/+/temperature", 1, fn(m: MqttMessage) {
+        let v = m.json();
+        print("reading ${m.topic}: ${v.get("celsius")} °C at ${v.get("at")}");
+    });
+
+    let o = MqttClient.parseUrl(url);
+    o.clientId = "sensor-kitchen";
+    o.will = MqttMessage.text("sensors/kitchen/status", "offline", 1, true);
+    let sensor = new MqttClient(o);
+    sensor.connect();
+    sensor.publish("sensors/kitchen/status", "online", 1, true);
+    for (i in 0..5) {
+        let celsius = 20.0 + (i as float) * 0.5;
+        sensor.publish("sensors/kitchen/temperature", "{\"celsius\":${celsius},\"at\":${Time.nowMs()}}", 1);
+        Async.sleepMs(200);
+    }
+    sensor.publish("sensors/kitchen/status", "offline", 1, true);
+    sensor.disconnect();
+    Async.sleepMs(200);
+    monitor.disconnect();
+}

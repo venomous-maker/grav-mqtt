@@ -1,0 +1,6 @@
+name = "grav-mqtt"
+lib = "src/mqtt.grav"
+grav = ">=1.24.0-beta.7"
+paths = ["src"]
+
+[dependencies]

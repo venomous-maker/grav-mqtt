@@ -1,0 +1,11 @@
+# test, example and benchmark binaries
+/tests/*
+!/tests/*.grav
+/examples/*
+!/examples/*.grav
+/bench/*
+!/bench/*.grav
+!/bench/*.py
+!/bench/README.md
+*.gen.c
+grav-generated.c

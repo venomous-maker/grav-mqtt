@@ -1,0 +1,461 @@
+// grav-mqtt's tests. The codec and topic tests need nothing; the others start
+// their own Mosquitto brokers (plain, with a password file, and with TLS, on free
+// ports in a temporary folder) and a fake broker that breaks the protocol.
+// `mosquitto`, `mosquitto_passwd` and `openssl` must be on PATH.
+import "std"
+import "../src/mqtt.grav"
+use mqtt.*
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+fn scratch() -> string {
+    let d = OS.getEnvOr("TMPDIR", "/tmp") + "/grav-mqtt-test-${OS.pid()}";
+    Dir.create(d);
+    return d;
+}
+
+// A Mosquitto broker on a free port, configured with `extra` lines.
+class Broker {
+    public port: int
+    public child: Child
+    public dir: string
+    constructor(name: string, extra: string, port: int = 0) {
+        self.dir = scratch();
+        self.port = port > 0 ? port : Net.freePort();
+        let conf = "${self.dir}/${name}.conf";
+        new File(conf).write("listener ${self.port} 127.0.0.1\npersistence false\n" + extra);
+        self.child = new Command("mosquitto").args(["-c", conf]).spawn();
+        let until = Time.monotonicMs() + 5000;
+        while (!Net.isReachable("127.0.0.1", self.port, 200)) {
+            if (Time.monotonicMs() > until) { throw new StateError("mosquitto did not start on ${self.port}"); }
+            Async.sleepMs(20);
+        }
+    }
+    public fn url(query: string = "") -> string { return "mqtt://127.0.0.1:${self.port}" + (query == "" ? "" : "?" + query); }
+    public fn stop() { self.child.kill(); self.child.wait(); }
+}
+
+fn plain() -> Broker { return new Broker("plain", "allow_anonymous true\n"); }
+
+// Strings that handlers (on the client's thread) collect for the test to read.
+class Seen {
+    private lock: Mutex = new Mutex()
+    private items: Array<string> = new Array<string>()
+    public fn add(x: string) { self.lock.lock(); self.items.push(x); self.lock.unlock(); }
+    public fn size() -> int { self.lock.lock(); let n = self.items.size(); self.lock.unlock(); return n; }
+    public fn all() -> Array<string> { self.lock.lock(); let c = self.items.copy(); self.lock.unlock(); return c; }
+}
+
+// Waits up to `ms` for `cond`.
+fn eventually(ms: int, cond: fn() -> bool) -> bool {
+    let until = Time.monotonicMs() + (ms as long);
+    while (Time.monotonicMs() < until) {
+        if (cond()) { return true; }
+        Async.sleepMs(10);
+    }
+    return cond();
+}
+
+// A broker that answers CONNECT with `connack`, then hands the socket to `script`.
+fn fakeBroker(connack: Bytes, script: fn(TcpStream)) -> int {
+    let l = TcpListener.bind("127.0.0.1", 0);
+    let port = l.port();
+    Thread.spawn(fn() {
+        let s = l.accept();
+        readPacket(s);
+        s.writeBytes(connack);
+        try { script(s); } catch (e: Exception) {
+            // (the client hung up: what some tests want)
+        }
+        s.close();
+        l.close();
+    }).detach();
+    return port;
+}
+// Reads one packet: its first byte, then its body.
+fn readPacket(s: TcpStream) -> Bytes {
+    let first = s.readExactly(1).get(0);
+    let n = 0;
+    let shift = 0;
+    while (true) {
+        let d = s.readExactly(1).get(0);
+        n = n | ((d & 127) << shift);
+        if ((d & 128) == 0) { break; }
+        shift += 7;
+    }
+    let out = new Bytes();
+    out.appendByte(first);
+    if (n > 0) { out.append(s.readExactly(n)); }
+    return out;
+}
+// Whether `f` throws.
+fn throws(f: fn()) -> bool {
+    try { f(); } catch (e: Exception) { return true; }
+    return false;
+}
+fn hex(h: string) -> Bytes { return Bytes.fromHex(h); }
+fn connackOk() -> Bytes { return hex("20020000"); }
+
+fn quick(port: int, query: string = "") -> MqttOptions {
+    let o = MqttClient.parseUrl("mqtt://127.0.0.1:${port}" + (query == "" ? "" : "?" + query));
+    o.autoReconnect = false;
+    return o;
+}
+
+// ── the wire format ───────────────────────────────────────────────────────────
+
+test "variable byte integers: every boundary, and only the shortest form" {
+    for (v in [0 as long, 127, 128, 16383, 16384, 2097151, 2097152, 268435455]) {
+        let b = new Bytes();
+        Packet.appendVarint(b, v);
+        assertEq(b.size(), Packet.varintSize(v));
+        assertEq(new PacketReader(b, "test").varint(), v);
+    }
+    assertEq(throws(fn() { Packet.appendVarint(new Bytes(), 268435456); }), true);
+    assertEq(throws(fn() { new PacketReader(hex("8000"), "t").varint(); }), true);          // 0 in two bytes
+    assertEq(throws(fn() { new PacketReader(hex("ffffffff7f"), "t").varint(); }), true);    // five bytes
+    assertEq(throws(fn() { new PacketReader(hex("80"), "t").varint(); }), true);            // cut short
+}
+
+test "strings: UTF-8 is checked as MQTT asks" {
+    assertEq(new PacketReader(hex("0003616263"), "t").str(), "abc");
+    assertEq(new PacketReader(hex("0004f09f9880"), "t").str(), "😀");
+    for (bad in ["000100", "0002c080", "0003eda080", "0004f4908080", "0001ff", "0002e282", "0005616263"]) {
+        let caught = false;
+        try { new PacketReader(hex(bad), "t").str(); } catch (e: MqttProtocolError) { caught = true; }
+        assertEq("${bad} ${caught}", "${bad} true");
+    }
+}
+
+test "properties: only those a packet may carry, each once (user properties repeat)" {
+    let w = new PacketWriter();
+    let p = new MqttProperties();
+    p.contentType = "text/plain";
+    p.addUser("a", "1").addUser("a", "2");
+    p.correlationData = Bytes.fromString("xyz");
+    Packet.writeProperties(w, p);
+    let back = Packet.readProperties(new PacketReader(w.buf, "PUBLISH"), Packet.PUBLISH_PROPS);
+    assertEq(back.contentType, "text/plain");
+    assertEq("${back.userProperties.size()} ${back.user("a")} ${back.correlationData.toString()}", "2 1 xyz");
+    // Session Expiry in a PUBLISH, Content Type twice, an unknown identifier:
+    for (bad in ["051100000001", "0a0300017803000179", "023f00"]) {
+        let caught = false;
+        try { Packet.readProperties(new PacketReader(hex(bad), "PUBLISH"), Packet.PUBLISH_PROPS); } catch (e: MqttProtocolError) { caught = true; }
+        assertEq("${bad} ${caught}", "${bad} true");
+    }
+    // A list longer than the packet.
+    assertEq(throws(fn() { Packet.readProperties(new PacketReader(hex("0901"), "PUBLISH"), Packet.PUBLISH_PROPS); }), true);
+}
+
+test "topic filters match as the specification's examples say" {
+    let yes = [["sport/tennis/player1/#", "sport/tennis/player1"], ["sport/tennis/player1/#", "sport/tennis/player1/ranking"],
+               ["sport/tennis/player1/#", "sport/tennis/player1/score/wimbledon"], ["sport/#", "sport"], ["#", "a/b/c"],
+               ["sport/tennis/+", "sport/tennis/player1"], ["sport/+", "sport/"], ["+/+", "/finance"], ["/+", "/finance"],
+               ["$SYS/#", "$SYS/broker"], ["$SYS/+/x", "$SYS/a/x"], ["$share/g1/a/+", "a/b"], ["a/b", "a/b"], ["+", "a"],
+               ["a/+/c", "a//c"], ["+/#", "a"]];
+    let no = [["sport/tennis/+", "sport/tennis/player1/ranking"], ["sport/+", "sport"], ["+", "/finance"],
+              ["#", "$SYS/broker"], ["+/monitor/Clients", "$SYS/monitor/Clients"], ["a/b", "a/b/c"], ["a/b/c", "a/b"],
+              ["a/b", "A/b"], ["a/+", "a/b/c"], ["$share/g1/a/+", "$share/g1/a/b/c"], ["ab", "a"], ["a", "ab"]];
+    for (p in yes) { assertEq("${p[0]} ${p[1]} ${Topic.matches(p[0], p[1])}", "${p[0]} ${p[1]} true"); }
+    for (p in no) { assertEq("${p[0]} ${p[1]} ${Topic.matches(p[0], p[1])}", "${p[0]} ${p[1]} false"); }
+}
+
+test "topic names and filters are checked before anything is sent" {
+    for (f in ["a/#", "#", "+/b/+", "$share/g/a/#", "/"]) { Topic.checkFilter(f); }
+    for (f in ["", "a/#/b", "a#", "a/b+", "$share/g", "$share//a", "$share/g+/a"]) { assertEq(throws(fn() { Topic.checkFilter(f); }), true); }
+    for (t in ["", "a/+", "a/#"]) { assertEq(throws(fn() { Topic.checkName(t); }), true); }
+    Topic.checkName("a/b");
+}
+
+test "URLs" {
+    let o = MqttClient.parseUrl("mqtts://us%40r:p%3Ass@broker.example:9999?clientId=c1&version=5&keepAlive=30&clean=false&sessionExpiry=600&timeout=500&reconnect=false");
+    assertEq("${o.tls} ${o.host} ${o.port} ${o.username} ${o.password} ${o.clientId} ${o.version} ${o.keepAliveSeconds} ${o.cleanStart} ${o.sessionExpirySeconds} ${o.timeoutMs} ${o.autoReconnect}",
+             "true broker.example 9999 us@r p:ss c1 5 30 false 600 500 false");
+    assertEq(MqttClient.parseUrl("mqtt://h").port, 1883);
+    assertEq(MqttClient.parseUrl("mqtts://h").port, 8883);
+    assertEq(MqttClient.parseUrl("mqtt://[::1]:1884").host, "::1");
+    assertEq(throws(fn() { MqttClient.parseUrl("http://h"); }), true);
+    assertEq(throws(fn() { MqttClient.parseUrl("mqtt://h?nope=1"); }), true);
+    assertEq(throws(fn() { new MqttClient(MqttClient.parseUrl("mqtt://h?version=3")); }), true);
+    assertEq(Str.startsWith(new MqttClient(MqttClient.parseUrl("mqtt://h")).clientId(), "grav-"), true);
+}
+
+// ── against Mosquitto ─────────────────────────────────────────────────────────
+
+test "QoS 0, 1 and 2 reach handlers, the inbox and onMessage, in both versions" {
+    let b = plain();
+    for (v in [4, 5]) {
+        let c = MqttClient.open(b.url("version=${v}"));
+        let got = new Seen();
+        assertEq(c.subscribe("h/#", 2, fn(m: MqttMessage) { got.add("${m.qos}:${m.text()}"); }), 2);
+        assertEq(c.subscribe("box/+", 1), 1);
+        for (q in [0, 1, 2]) { c.publish("h/x", "m${q}", q); }
+        c.publish("box/a", "first", 1);
+        c.publishBytes("box/b", Bytes.fromHex("00ff00"), 2);
+        let m1 = c.receive(3000);
+        let m2 = c.receive(3000);
+        assertEq("${m1.topic} ${m1.text()} ${m1.qos}", "box/a first 1");
+        assertEq("${m2.topic} ${m2.payload.toHex()} ${m2.qos}", "box/b 00ff00 1");    // granted 1
+        assertEq(eventually(3000, fn() -> bool { return got.size() == 3; }), true);
+        assertEq("${got.all()}", "[\"0:m0\", \"1:m1\", \"2:m2\"]");
+        // With onMessage, the inbox is skipped.
+        let other = new AtomicInt(0);
+        c.onMessage(fn(m: MqttMessage) { other.increment(); });
+        c.publish("box/c", "x", 1);
+        assertEq(eventually(3000, fn() -> bool { return other.get() == 1; }), true);
+        assertEq(c.receive(100), null);
+        c.unsubscribe("h/#");
+        c.publish("h/x", "after", 1);
+        Async.sleepMs(100);
+        assertEq(got.size(), 3);
+        c.disconnect();
+        assertEq(c.isConnected(), false);
+    }
+    b.stop();
+}
+
+test "threads publish at once, and a handler may publish (not wait) but not subscribe" {
+    let b = plain();
+    let c = MqttClient.open(b.url("version=5"));
+    let count = new AtomicInt(0);
+    c.subscribe("many/#", 1, fn(m: MqttMessage) { count.increment(); });
+    let wg = new WaitGroup();
+    for (t in 0..4) {
+        wg.add(1);
+        Thread.spawn(fn() { for (i in 0..200) { c.publish("many/${t}", "m${i}", 1 + i % 2); } wg.done(); }).detach();
+    }
+    wg.wait();
+    assertEq(eventually(5000, fn() -> bool { return count.get() == 800; }), true);
+    // A handler that republishes with QoS 2, and one that tries to subscribe.
+    let refused = new Seen();
+    c.subscribe("relay/in", 1, fn(m: MqttMessage) {
+        c.publish("relay/out", m.text() + "!", 2);
+        try { c.subscribe("x/y", 0); } catch (e: StateError) { refused.add(e.message()); }
+    });
+    let out = MqttClient.open(b.url());
+    out.subscribe("relay/out", 2);
+    c.publish("relay/in", "ping", 1);
+    let r = out.receive(3000);
+    assertEq(r == null ? "none" : r.text(), "ping!");
+    assertEq(refused.size(), 1);
+    c.disconnect(); out.disconnect();
+    b.stop();
+}
+
+test "retained messages, and MQTT 5 properties and subscription options" {
+    let b = plain();
+    let c = MqttClient.open(b.url("version=5"));
+    c.publish("r/state", "on", 1, true);
+    let m = MqttMessage.text("p/x", "{\"a\":1}", 1);
+    m.props().contentType = "application/json";
+    m.props().responseTopic = "p/reply";
+    m.props().correlationData = Bytes.fromString("id-7");
+    m.props().messageExpiry = 60;
+    m.props().addUser("k", "v1").addUser("k", "v2");
+    let s = new MqttSubscription("p/#", 1);
+    s.noLocal = false;
+    c.subscribeWith(s);
+    c.publishMessage(m);
+    let got = c.receive(3000);
+    assertEq("${got.properties.contentType} ${got.properties.responseTopic} ${got.properties.correlationData.toString()}",
+             "application/json p/reply id-7");
+    assertEq("${got.properties.userProperties.size()} ${got.properties.user("k")} ${got.json().get("a")}", "2 v1 1");
+    // noLocal: our own message is not sent back.
+    let own = new MqttSubscription("own/x", 1);
+    own.noLocal = true;
+    c.subscribeWith(own);
+    c.publish("own/x", "mine", 1);
+    assertEq(c.receive(300), null);
+    // A new subscriber gets the retained message, flagged.
+    let d = MqttClient.open(b.url("version=4"));
+    d.subscribe("r/#", 1);
+    let r = d.receive(3000);
+    assertEq("${r.topic} ${r.text()} ${r.retain}", "r/state on true");
+    // retainHandling 2: never.
+    let e = new MqttSubscription("r/#", 1);
+    e.retainHandling = 2;
+    let c2 = MqttClient.open(b.url("version=5"));
+    c2.subscribeWith(e);
+    assertEq(c2.receive(300), null);
+    assertEq(throws(fn() { let x = new MqttSubscription("a", 0); x.noLocal = true; d.subscribeWith(x); }), true);   // 3.1.1
+    c.disconnect(); d.disconnect(); c2.disconnect();
+    b.stop();
+}
+
+test "a session is resumed: subscriptions and the QoS 1 messages missed meanwhile" {
+    let b = plain();
+    for (v in [4, 5]) {
+        let id = "resume-${v}-${OS.pid()}";
+        let o = quick(b.port, "version=${v}&clientId=${id}&clean=false&sessionExpiry=300");
+        let a = new MqttClient(o);
+        assertEq(a.connect(), false);
+        a.subscribe("s/${v}", 1);
+        a.disconnect();
+        let p = MqttClient.open(b.url("version=4"));
+        p.publish("s/${v}", "while away", 1);
+        p.disconnect();
+        let again = new MqttClient(quick(b.port, "version=${v}&clientId=${id}&clean=false&sessionExpiry=300"));
+        assertEq(again.connect(), true);
+        let m = again.receive(3000);
+        assertEq(m == null ? "none" : m.text(), "while away");
+        again.disconnect();
+    }
+    b.stop();
+}
+
+test "the will is published when a client is cut off" {
+    let b = plain();
+    let w = MqttClient.open(b.url());
+    w.subscribe("wills/#", 1);
+    let o = quick(b.port, "clientId=doomed-${OS.pid()}&keepAlive=1");
+    o.will = MqttMessage.text("wills/doomed", "gone", 1);
+    let doomed = new MqttClient(o);
+    doomed.connect();
+    // A second client with the same id takes the session over: the first one's will goes out.
+    let thief = new MqttClient(quick(b.port, "clientId=doomed-${OS.pid()}"));
+    thief.connect();
+    let m = w.receive(5000);
+    assertEq(m == null ? "none" : "${m.topic} ${m.text()}", "wills/doomed gone");
+    assertEq(eventually(3000, fn() -> bool { return !doomed.isConnected(); }), true);
+    // disconnect() is a goodbye: no will.
+    thief.disconnect();
+    assertEq(w.receive(500), null);
+    doomed.disconnect(); w.disconnect();
+    b.stop();
+}
+
+test "a client reconnects, subscribes again and sends what was waiting" {
+    let b = plain();
+    let port = b.port;
+    let o = quick(port, "version=5");
+    o.autoReconnect = true;
+    o.reconnectMinMs = 50;
+    o.reconnectMaxMs = 200;
+    let c = new MqttClient(o);
+    let lost = new AtomicInt(0);
+    let ups = new AtomicInt(0);
+    c.onConnectionLost(fn(why: string) { lost.increment(); });
+    c.onConnect(fn(session: bool) { ups.increment(); });
+    c.connect();
+    c.subscribe("re/#", 1);
+    b.stop();
+    assertEq(eventually(3000, fn() -> bool { return lost.get() == 1; }), true);
+    // QoS 1 while down: sent once the broker is back.
+    let done = new AtomicBool(false);
+    Thread.spawn(fn() { c.publish("re/queued", "late", 1); done.set(true); }).detach();
+    Async.sleepMs(200);
+    assertEq(throws(fn() { c.publish("re/x", "qos0 while down", 0); }), true);
+    let b2 = new Broker("again", "allow_anonymous true\n", port);
+    assertEq(eventually(5000, fn() -> bool { return c.isConnected(); }), true);
+    assertEq(eventually(5000, fn() -> bool { return done.get(); }), true);
+    assertEq(ups.get(), 2);
+    // The subscription was made again on the new broker.
+    let p = MqttClient.open(b2.url());
+    p.publish("re/after", "back", 1);
+    let got = new Array<string>();
+    for (i in 0..2) { let m = c.receive(3000); if (m != null) { got.push(m.text()); } }
+    got.sort();
+    assertEq("${got}", "[\"back\", \"late\"]");
+    c.disconnect(); p.disconnect();
+    b2.stop();
+}
+
+test "a bad password is refused with the broker's reason, in both versions" {
+    let dir = scratch();
+    let pw = "${dir}/passwd";
+    new Command("mosquitto_passwd").args(["-b", "-c", pw, "alice", "s3cret"]).run();
+    let b = new Broker("auth", "allow_anonymous false\npassword_file ${pw}\n");
+    let ok = MqttClient.open("mqtt://alice:s3cret@127.0.0.1:${b.port}");
+    ok.publish("a", "b", 1);
+    ok.disconnect();
+    for (v in [4, 5]) {
+        let code = -1;
+        try { MqttClient.open("mqtt://alice:wrong@127.0.0.1:${b.port}?version=${v}&reconnect=false"); } catch (e: MqttError) { code = e.code; }
+        assertEq(code, v == 4 ? 5 : 135);
+    }
+    b.stop();
+}
+
+test "TLS, checked against our own certificate authority" {
+    let d = scratch();
+    let sh = "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=grav-mqtt-ca -keyout ${d}/ca.key -out ${d}/ca.pem 2>/dev/null && " +
+             "openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout ${d}/srv.key -out ${d}/srv.csr 2>/dev/null && " +
+             "printf 'subjectAltName=DNS:localhost,IP:127.0.0.1' > ${d}/ext && " +
+             "openssl x509 -req -in ${d}/srv.csr -CA ${d}/ca.pem -CAkey ${d}/ca.key -CAcreateserial -days 2 -extfile ${d}/ext -out ${d}/srv.pem 2>/dev/null";
+    assertEq(new Command("sh").args(["-c", sh]).run().code, 0);
+    let b = new Broker("tls", "allow_anonymous true\ncertfile ${d}/srv.pem\nkeyfile ${d}/srv.key\n");
+    let o = MqttClient.parseUrl("mqtts://localhost:${b.port}?reconnect=false");
+    o.tlsContext = TlsContext.client().trustFile("${d}/ca.pem");
+    let c = new MqttClient(o);
+    c.connect();
+    c.subscribe("tls/x", 1);
+    c.publish("tls/x", "secret", 1);
+    assertEq(c.receive(3000).text(), "secret");
+    c.disconnect();
+    // Not trusted: the system's authorities do not know ours.
+    assertEq(throws(fn() { MqttClient.open("mqtts://localhost:${b.port}?reconnect=false"); }), true);
+    b.stop();
+}
+
+// ── a broker that misbehaves ──────────────────────────────────────────────────
+
+test "a packet past maxPacketBytes ends the connection before it is read" {
+    let why = new Seen();
+    // PUBLISH saying 200 MB follow.
+    let port = fakeBroker(connackOk(), fn(s: TcpStream) { s.writeBytes(hex("3080808060")); Async.sleepMs(2000); });
+    let c = new MqttClient(quick(port));
+    c.onConnectionLost(fn(w: string) { why.add(w); });
+    c.connect();
+    assertEq(eventually(3000, fn() -> bool { return why.size() == 1; }), true);
+    assertEq(Str.contains(why.all()[0], "maxPacketBytes"), true);
+    c.disconnect();
+}
+
+test "a broker breaking the protocol is dropped" {
+    // A topic with a wildcard; invalid UTF-8; QoS 3; a PUBACK with flags; SUBACK for nothing is ignored, but a CONNACK twice is not.
+    for (bad in ["300500032f2b2f", "30050003c0802f", "36050001610001", "4102000a", "20020000"]) {
+        let why = new Seen();
+        let port = fakeBroker(connackOk(), fn(s: TcpStream) { s.writeBytes(hex(bad)); Async.sleepMs(2000); });
+        let c = new MqttClient(quick(port));
+        c.onConnectionLost(fn(w: string) { why.add(w); });
+        c.connect();
+        assertEq("${bad} ${eventually(3000, fn() -> bool { return why.size() == 1; })}", "${bad} true");
+        c.disconnect();
+    }
+}
+
+test "no answer: publish times out, and a silent broker is dropped by the keep-alive" {
+    let port = fakeBroker(connackOk(), fn(s: TcpStream) { while (true) { readPacket(s); } });
+    let o = quick(port, "timeout=300");
+    let c = new MqttClient(o);
+    c.connect();
+    let start = Time.monotonicMs();
+    assertEq(throws(fn() { c.publish("t", "x", 1); }), true);
+    let took = Time.monotonicMs() - start;
+    assertEq(took >= 290 && took < 2000, true);
+    c.disconnect();
+
+    let lost = new AtomicInt(0);
+    let port2 = fakeBroker(connackOk(), fn(s: TcpStream) { while (true) { readPacket(s); } });   // never a PINGRESP
+    let k = new MqttClient(quick(port2, "keepAlive=1&timeout=300"));
+    k.onConnectionLost(fn(w: string) { lost.increment(); });
+    k.connect();
+    assertEq(eventually(4000, fn() -> bool { return lost.get() == 1; }), true);
+    k.disconnect();
+}
+
+test "a refused CONNACK and a refused SUBACK are MqttErrors" {
+    let port = fakeBroker(hex("20020005"), fn(s: TcpStream) {});
+    let code = -1;
+    try { new MqttClient(quick(port)).connect(); } catch (e: MqttError) { code = e.code; }
+    assertEq(code, 5);
+    // SUBACK 0x80 for packet 1.
+    let port2 = fakeBroker(connackOk(), fn(s: TcpStream) { readPacket(s); s.writeBytes(hex("9003000180")); Async.sleepMs(1000); });
+    let c = new MqttClient(quick(port2));
+    c.connect();
+    let sub = -1;
+    try { c.subscribe("x", 1); } catch (e: MqttError) { sub = e.code; }
+    assertEq(sub, 128);
+    assertEq(c.subscriptions().size(), 0);
+    c.disconnect();
+}
