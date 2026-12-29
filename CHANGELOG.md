@@ -6,6 +6,8 @@ compiler versions it builds with.
 
 ## Unreleased
 
+- Needs grav 1.25.0 or later, and the new releases of the packages it depends on.
+
 ## 0.2.0 (2026-12-29)
 
 - **Requires Grav 1.24.0-beta.8**, whose std makes one TLS session safe to use from several
